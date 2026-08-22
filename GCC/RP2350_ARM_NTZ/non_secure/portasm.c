@@ -519,6 +519,7 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "   mrsne r0, psp                                   \n"
             "   ldr r1, =vPortSVCHandler_C                      \n"
             "   bx r1                                           \n"
+            "   .ltorg                                          \n" /* make sure the pool is placed here, so ldr doesn't generate a too long jump */
         );
     }
 

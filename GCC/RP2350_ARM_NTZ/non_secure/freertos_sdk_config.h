@@ -1,3 +1,5 @@
+// clang-format off
+
 /*
  * FreeRTOS Kernel <DEVELOPMENT BRANCH>
  * Copyright (C) 2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
@@ -32,6 +34,11 @@
 #ifndef __ASSEMBLER__
     #include "FreeRTOSConfig.h"
     #include "rp2040_config.h"
+
+#ifdef __cplusplus
+    extern "C" {
+#endif
+
     #ifndef PICO_USE_MALLOC_MUTEX
         /* malloc needs to be made thread safe */
         #define PICO_USE_MALLOC_MUTEX    1
@@ -73,5 +80,10 @@
         extern void xPortSyncInternalYieldUntilBefore( absolute_time_t t );
         #define sync_internal_yield_until_before( t )    xPortSyncInternalYieldUntilBefore( t )
     #endif /* configSUPPORT_PICO_TIME_INTEROP */
+
+#ifdef __cplusplus
+    }
+#endif
+
 #endif /* __ASSEMBLER__ */
 #endif /* ifndef FREERTOS_SDK_CONFIG_H */

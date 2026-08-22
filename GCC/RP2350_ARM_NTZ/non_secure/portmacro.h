@@ -72,20 +72,66 @@
 /**
  * @brief Critical section management.
  */
-#define portSET_INTERRUPT_MASK()        ulSetInterruptMask()
-#define portCLEAR_INTERRUPT_MASK(state) vClearInterruptMask( state )
+
+/* ulSetInterruptMask()/vClearInterruptMask() in portasm.c are __asm bodies that end in their own
+ * "bx lr", so no amount of LTO can inline them: every critical section, every taskENTER_CRITICAL()
+ * and every portDISABLE_INTERRUPTS() pays a bl into flash plus the return. They are written that way
+ * for the MPU build, where they must be naked PRIVILEGED_FUNCTIONs -- and this port does not support
+ * that build at all (configENABLE_MPU/configENABLE_TRUSTZONE must be 0, see the port README), so the
+ * cost buys nothing here. The kernel's own ARMv7-M port inlines the identical operation.
+ * Same instructions and the same barriers as portasm.c, only without the call. */
+portFORCE_INLINE static uint32_t ulPortSetInterruptMaskInline( void )
+{
+    uint32_t ulOriginalBASEPRI, ulNewBASEPRI;
+
+    __asm volatile
+    (
+        "   mrs %0, basepri                                 \n"
+        "   mov %1, %2                                      \n"
+        "   msr basepri, %1                                 \n"
+        "   dsb                                             \n"
+        "   isb                                             \n"
+        : "=r" ( ulOriginalBASEPRI ), "=r" ( ulNewBASEPRI )
+        : "i" ( configMAX_SYSCALL_INTERRUPT_PRIORITY )
+        : "memory"
+    );
+
+    return ulOriginalBASEPRI;
+}
+
+portFORCE_INLINE static void vPortClearInterruptMaskInline( uint32_t ulMask )
+{
+    __asm volatile
+    (
+        "   msr basepri, %0                                 \n"
+        "   dsb                                             \n"
+        "   isb                                             \n"
+        ::"r" ( ulMask ) : "memory"
+    );
+}
+
+#define portSET_INTERRUPT_MASK()        ulPortSetInterruptMaskInline()
+#define portCLEAR_INTERRUPT_MASK(state) vPortClearInterruptMaskInline( state )
 #define portDISABLE_INTERRUPTS()        portSET_INTERRUPT_MASK()
 #define portENABLE_INTERRUPTS()         portCLEAR_INTERRUPT_MASK( 0 )
 
 #if ( configNUMBER_OF_CORES == 1 )
-    #define portSET_INTERRUPT_MASK_FROM_ISR()         ulSetInterruptMask()
-    #define portCLEAR_INTERRUPT_MASK_FROM_ISR( x )    vClearInterruptMask( x )
+    #define portSET_INTERRUPT_MASK_FROM_ISR()         ulPortSetInterruptMaskInline()
+    #define portCLEAR_INTERRUPT_MASK_FROM_ISR( x )    vPortClearInterruptMaskInline( x )
     #define portENTER_CRITICAL()                      vPortEnterCritical()
     #define portEXIT_CRITICAL()                       vPortExitCritical()
 #else /* ( configNUMBER_OF_CORES == 1 ) */
     /* SMP enabled */
     #undef portENTER_CRITICAL
     #undef portEXIT_CRITICAL
+
+    /* portmacrocommon.h (included above) routes these to the out-of-line portasm.c versions, and
+     * under SMP they are the hot ones: vTaskEnterCritical()/vTaskExitCritical() use them on every
+     * critical section. Same reasoning as ulPortSetInterruptMaskInline() above. */
+    #undef portSET_INTERRUPT_MASK_FROM_ISR
+    #undef portCLEAR_INTERRUPT_MASK_FROM_ISR
+    #define portSET_INTERRUPT_MASK_FROM_ISR()         ulPortSetInterruptMaskInline()
+    #define portCLEAR_INTERRUPT_MASK_FROM_ISR( x )    vPortClearInterruptMaskInline( x )
 
     extern void vTaskEnterCritical( void );
     extern void vTaskExitCritical( void );

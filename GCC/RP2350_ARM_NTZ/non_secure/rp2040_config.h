@@ -87,6 +87,27 @@
 #endif
 #endif
 
+#if ( configSUPPORT_PICO_SYNC_INTEROP == 1 )
+
+/* The pico_sync interop parks waiting tasks on a direct task notification. The index it uses must
+ * not be used for anything else on a task that can block in an SDK synchronisation primitive
+ * (pico_sync mutexes/semaphores/queues, sleep_*), which in practice means any task at all — pick a
+ * free index and size configTASK_NOTIFICATION_ARRAY_ENTRIES accordingly. Defaults to the last
+ * entry of the array. */
+    #ifndef configPICO_SYNC_NOTIFY_INDEX
+        #define configPICO_SYNC_NOTIFY_INDEX    ( configTASK_NOTIFICATION_ARRAY_ENTRIES - 1 )
+    #endif
+
+    #if ( configUSE_TASK_NOTIFICATIONS != 1 )
+        #error "configSUPPORT_PICO_SYNC_INTEROP requires configUSE_TASK_NOTIFICATIONS"
+    #endif
+
+    #if ( configPICO_SYNC_NOTIFY_INDEX >= configTASK_NOTIFICATION_ARRAY_ENTRIES )
+        #error "configPICO_SYNC_NOTIFY_INDEX is outside configTASK_NOTIFICATION_ARRAY_ENTRIES"
+    #endif
+
+#endif /* configSUPPORT_PICO_SYNC_INTEROP */
+
 /* *INDENT-OFF* */
 #ifdef __cplusplus
     }

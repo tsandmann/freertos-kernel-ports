@@ -1,3 +1,4 @@
+/* clang-format off */
 /*
  * FreeRTOS Kernel <DEVELOPMENT BRANCH>
  * Copyright (C) 2021 Amazon.com, Inc. or its affiliates. All Rights Reserved.
@@ -395,15 +396,67 @@ typedef void ( * portISR_t )( void );
 #endif /* ( configSUPPORT_PICO_SYNC_INTEROP == 1 || configNUMBER_OF_CORES > 1 ) */
 #if ( configSUPPORT_PICO_SYNC_INTEROP == 1 )
     #include "pico/lock_core.h"
-    #include "event_groups.h"
-    #if configSUPPORT_STATIC_ALLOCATION
-        static StaticEventGroup_t xStaticEventGroup;
-        #define pEventGroup    ( &xStaticEventGroup )
-    #endif /* configSUPPORT_STATIC_ALLOCATION */
-    static EventGroupHandle_t xEventGroup;
+
+/**
+ * @brief One wait list per SDK spin lock, plus a direct task notification per waiter.
+ *
+ * Replaces the single event group this port used to park waiters on. The event group multiplexed
+ * every spin lock onto at most 24 bits, and the bit is shared state: between a waiter's
+ * spin_unlock() and its xEventGroupWaitBits() another waiter could consume the bit, dropping this
+ * waiter's notification for good. No arrangement of that shared bit can close the window, because a
+ * task cannot enqueue itself on the event group while still holding the spin lock under which it
+ * checked the caller's state.
+ *
+ * A task notification is per-task state with a counter, so the window disappears: the waiter links
+ * itself into the list *under the very spin lock the caller used to test its condition* (a pointer
+ * store, no blocking), releases the lock, and only then waits. A notify that lands in between has
+ * already incremented the task's notification value, so the wait returns immediately.
+ *
+ * Node lifetime: the node lives on the blocking task's stack. A notifier copies the task handles out
+ * of the list while still holding the spin lock (see prvPortSyncNotify()) and never touches a node
+ * afterwards, and a waiter always unlinks under the lock before returning — so no notifier can
+ * observe a node whose owner has left.
+ *
+ * One list per spin lock is *not* one list per primitive. sem_init()/mutex_init()/queue_init() draw
+ * their lock from next_striped_spin_lock_num(), which hands out PICO_SPINLOCK_ID_STRIPED_FIRST..LAST
+ * — eight locks — round-robin across the whole firmware, so unrelated primitives routinely share one
+ * and which ones do is decided by construction order. The list must stay keyed on the lock, because
+ * the lock is what makes access to it atomic; but waking every task on it would wake tasks blocked on
+ * an entirely different primitive. Each of those re-checks its own condition, fails, and sleeps
+ * again — and since the SDK's acquire paths are do/while loops, that costs a full extra block/wake
+ * round each, charged to the notifier's core.
+ *
+ * Hence pxLockCore: waiters record the primitive they are actually waiting on, and prvPortSyncNotify()
+ * skips the ones that do not match. Safe because every SDK primitive pairs its wait and its notify on
+ * the same lock_core object (&sem->core, &mtx->core, &q->core, &sleep_notifier) — filtering is
+ * stricter than the SDK's own default (a global __sev()), never looser.
+ */
+    typedef struct PortSyncWaiter
+    {
+        struct PortSyncWaiter * pxNext;
+        TaskHandle_t xTask;
+        const struct lock_core * pxLockCore; /* the primitive waited on; see the note on striping below */
+    } PortSyncWaiter_t;
+
+    static PortSyncWaiter_t * pxPortSyncWaitLists[ NUM_SPIN_LOCKS ];
+
+/* Task handles copied out per pass while the spin lock is held. More waiters than this on one lock
+ * simply take another pass; the notify itself always happens with the lock released. */
+    #define portPICO_SYNC_NOTIFY_BATCH    8
+
+/* Defined below with the rest of the mechanism, but needed by prvDoorbellInterruptHandler(),
+ * which sits above it in the file and calls it in the single-core build. */
+    static void prvPortSyncNotify( spin_lock_t * pxSpinLock,
+                                   uint32_t ulLockNum,
+                                   const struct lock_core * pxLockCore,
+                                   uint32_t ulSave,
+                                   BaseType_t xFromISR );
+
     #if ( configNUMBER_OF_CORES == 1 )
-        static EventBits_t uxCrossCoreEventBits;
-        static spin_lock_t * pxCrossCoreSpinLock; /* protects uxCrossCoreEventBits */
+        /* One bit per spin lock (NUM_SPIN_LOCKS <= 32), collected on a non-FreeRTOS core and handed
+         * to the FreeRTOS core by the doorbell IRQ. Distinct per lock, unlike the event bits. */
+        static uint32_t ulCrossCoreLockMask;
+        static spin_lock_t * pxCrossCoreSpinLock; /* protects ulCrossCoreLockMask */
     #endif
 #endif /* configSUPPORT_PICO_SYNC_INTEROP */
 
@@ -604,6 +657,16 @@ PRIVILEGED_DATA volatile uint32_t ulCriticalNestings[ configNUMBER_OF_CORES ] = 
     {
         uint32_t ulReloadValue, ulCompleteTickPeriods, ulCompletedSysTickDecrements, ulSysTickDecrementsLeft;
         TickType_t xModifiableIdleTime;
+
+        #if ( configNUMBER_OF_CORES > 1 )
+            /* Only the tick core (configTICK_CORE) owns the SysTick; every other core is driven by
+             * the cross-core doorbell and has no per-core tick timer to suppress. A stray call from
+             * such a core must be a no-op rather than reprogramming the tick core's SysTick. */
+            if( portGET_CORE_ID() != configTICK_CORE )
+            {
+                return;
+            }
+        #endif
 
         /* Make sure the SysTick reload value does not overflow the counter. */
         if( xExpectedIdleTime > xMaximumPossibleSuppressedTicks )
@@ -837,9 +900,18 @@ __attribute__( ( weak ) ) void vPortSetupTimerInterrupt( void ) /* PRIVILEGED_FU
     /* Calculate the constants required to configure the tick interrupt. */
     #if ( configUSE_TICKLESS_IDLE == 1 )
     {
-        ulTimerCountsForOneTick = ( configSYSTICK_CLOCK_HZ / configTICK_RATE_HZ );
+        /* Derive the tickless constants from the live clk_sys rate — the same source the runtime
+         * SysTick LOAD below uses. The SysTick runs from the core clock here
+         * (portNVIC_SYSTICK_CLK_BIT_CONFIG == portNVIC_SYSTICK_CLK_BIT), so its rate is clk_sys.
+         * The generic ARMv8-M code referenced the compile-time configSYSTICK_CLOCK_HZ /
+         * configCPU_CLOCK_HZ, neither of which this port defines, so configUSE_TICKLESS_IDLE 1
+         * failed to compile at all before this fix. */
+        const uint32_t ulSysTickClockHz = clock_get_hz( clk_sys );
+        ulTimerCountsForOneTick = ( ulSysTickClockHz / configTICK_RATE_HZ );
         xMaximumPossibleSuppressedTicks = portMAX_24_BIT_NUMBER / ulTimerCountsForOneTick;
-        ulStoppedTimerCompensation = portMISSED_COUNTS_FACTOR / ( configCPU_CLOCK_HZ / configSYSTICK_CLOCK_HZ );
+        /* SysTick and core clock share the same source here, so the stopped-timer compensation
+         * ratio ( configCPU_CLOCK_HZ / configSYSTICK_CLOCK_HZ ) is 1. */
+        ulStoppedTimerCompensation = portMISSED_COUNTS_FACTOR;
     }
     #endif /* configUSE_TICKLESS_IDLE */
 
@@ -1709,13 +1781,24 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
             #if ( configNUMBER_OF_CORES != 1 )
                 portYIELD_FROM_ISR( pdTRUE );
             #elif ( configSUPPORT_PICO_SYNC_INTEROP == 1 )
-                BaseType_t xHigherPriorityTaskWoken = pdFALSE;
                 uint32_t ulSave = spin_lock_blocking( pxCrossCoreSpinLock );
-                EventBits_t ulBits = uxCrossCoreEventBits;
-                uxCrossCoreEventBits = 0;
+                uint32_t ulMask = ulCrossCoreLockMask;
+                ulCrossCoreLockMask = 0;
                 spin_unlock( pxCrossCoreSpinLock, ulSave );
-                xEventGroupSetBitsFromISR( xEventGroup, ulBits, &xHigherPriorityTaskWoken );
-                portYIELD_FROM_ISR( xHigherPriorityTaskWoken );
+
+                /* Notify the waiters of every lock the other core flagged. prvPortSyncNotify()
+                 * expects to be entered holding that lock and leaves it released. The mask carries
+                 * lock *numbers*, so there is no lock_core to filter on here — NULL wakes every
+                 * waiter on the lock, which is what this path did before filtering existed and is
+                 * the conservative choice: the SDK's callers all re-check under the lock. */
+                while( ulMask != 0 )
+                {
+                    uint32_t ulLockNum = ( uint32_t ) __builtin_ctz( ulMask );
+                    spin_lock_t * pxSpinLock = spin_lock_instance( ulLockNum );
+
+                    ulMask &= ~( 1u << ulLockNum );
+                    prvPortSyncNotify( pxSpinLock, ulLockNum, NULL, spin_lock_blocking( pxSpinLock ), pdTRUE );
+                }
             #endif /* configNUMBER_OF_CORES != 1 */
         }
     }
@@ -2521,25 +2604,157 @@ BaseType_t xPortIsInsideInterrupt( void )
         return get_core_num();
     }
 
-    static inline EventBits_t prvGetEventGroupBit( spin_lock_t * spinLock )
+/* Link this task into the wait list of ulLockNum. Called with that spin lock held, so the
+ * enqueue is atomic with respect to the caller's condition check and to any notify. */
+    static inline void prvPortSyncEnqueue( uint32_t ulLockNum,
+                                           PortSyncWaiter_t * pxWaiter,
+                                           const struct lock_core * pxLockCore )
     {
-        uint32_t ulBit;
-
-        #if ( configTICK_TYPE_WIDTH_IN_BITS == TICK_TYPE_WIDTH_16_BITS )
-            ulBit = 1u << ( spin_lock_get_num( spinLock ) & 0x7u );
-        #elif ( configTICK_TYPE_WIDTH_IN_BITS == TICK_TYPE_WIDTH_32_BITS )
-            ulBit = 1u << ( spin_lock_get_num( spinLock ) % 24 );
-        #endif /* configTICK_TYPE_WIDTH_IN_BITS */
-        return ( EventBits_t ) ulBit;
+        pxWaiter->xTask = xTaskGetCurrentTaskHandle();
+        pxWaiter->pxLockCore = pxLockCore;
+        pxWaiter->pxNext = pxPortSyncWaitLists[ ulLockNum ];
+        pxPortSyncWaitLists[ ulLockNum ] = pxWaiter;
     }
 
-    static inline EventBits_t prvGetAllEventGroupBits()
+/* Remove this task's node again, if a notify has not already taken it. Called with the spin lock
+ * held. Must run before the waiter returns: the node is stack-allocated, and leaving it linked
+ * would expose a notifier to a dead frame. */
+    static inline void prvPortSyncDequeue( uint32_t ulLockNum,
+                                           PortSyncWaiter_t * pxWaiter )
     {
-        #if ( configTICK_TYPE_WIDTH_IN_BITS == TICK_TYPE_WIDTH_16_BITS )
-            return ( EventBits_t ) 0xffu;
-        #elif ( configTICK_TYPE_WIDTH_IN_BITS == TICK_TYPE_WIDTH_32_BITS )
-            return ( EventBits_t ) 0xffffffu;
-        #endif /* configTICK_TYPE_WIDTH_IN_BITS */
+        PortSyncWaiter_t ** ppxLink = &pxPortSyncWaitLists[ ulLockNum ];
+
+        while( *ppxLink != NULL )
+        {
+            if( *ppxLink == pxWaiter )
+            {
+                *ppxLink = pxWaiter->pxNext;
+                break;
+            }
+
+            ppxLink = &( ( *ppxLink )->pxNext );
+        }
+    }
+
+/**
+ * @brief Wake the tasks waiting on pxLockCore, and release the spin lock while doing so.
+ *
+ * Entered with pxSpinLock held (ulSave is the caller's saved interrupt state) and returns with it
+ * released. Handles are copied out under the lock and the notifications are sent with it dropped:
+ * notifying under an SDK spin lock would take a kernel lock beneath it, an ordering that exists
+ * nowhere else in this port. Dropping the lock is also what makes the node lifetime work — once a
+ * handle is copied, the notifier never dereferences the node again, so the woken task is free to
+ * return and reclaim its frame.
+ *
+ * Only waiters whose pxLockCore matches are taken; foreign waiters that merely share the striped spin
+ * lock stay linked and asleep (see the note on PortSyncWaiter_t). pxLockCore NULL means "wake every
+ * waiter on this lock" and exists for the cross-core path, which is handed a lock *number* out of a
+ * bitmask and cannot name the primitive.
+ */
+    static void prvPortSyncNotify( spin_lock_t * pxSpinLock,
+                                   uint32_t ulLockNum,
+                                   const struct lock_core * pxLockCore,
+                                   uint32_t ulSave,
+                                   BaseType_t xFromISR )
+    {
+        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+        BaseType_t xMoreWaiters;
+
+        do
+        {
+            TaskHandle_t xBatch[ portPICO_SYNC_NOTIFY_BATCH ];
+            PortSyncWaiter_t ** ppxLink = &pxPortSyncWaitLists[ ulLockNum ];
+            PortSyncWaiter_t * pxRest;
+            UBaseType_t uxCount = 0;
+            UBaseType_t i;
+
+            while( ( uxCount < portPICO_SYNC_NOTIFY_BATCH ) && ( *ppxLink != NULL ) )
+            {
+                PortSyncWaiter_t * pxWaiter = *ppxLink;
+
+                if( ( pxLockCore == NULL ) || ( pxWaiter->pxLockCore == pxLockCore ) )
+                {
+                    /* Unlink; ppxLink now addresses the successor, so it must not advance. */
+                    *ppxLink = pxWaiter->pxNext;
+                    xBatch[ uxCount++ ] = pxWaiter->xTask;
+                }
+                else
+                {
+                    ppxLink = &( pxWaiter->pxNext );
+                }
+            }
+
+            /* "More waiters" must mean more *matching* ones. Taking it to mean "list not empty", as
+             * it did while every waiter was woken, would spin this loop forever the moment a foreign
+             * waiter shares the lock: the next pass would take nothing and find the list non-empty
+             * again. Everything before ppxLink has already been taken or skipped, so scanning from
+             * there is enough. */
+            xMoreWaiters = pdFALSE;
+
+            for( pxRest = *ppxLink; pxRest != NULL; pxRest = pxRest->pxNext )
+            {
+                if( ( pxLockCore == NULL ) || ( pxRest->pxLockCore == pxLockCore ) )
+                {
+                    xMoreWaiters = pdTRUE;
+                    break;
+                }
+            }
+
+            spin_unlock( pxSpinLock, ulSave );
+
+            for( i = 0; i < uxCount; i++ )
+            {
+                if( xFromISR != pdFALSE )
+                {
+                    vTaskNotifyGiveIndexedFromISR( xBatch[ i ], configPICO_SYNC_NOTIFY_INDEX,
+                                                   &xHigherPriorityTaskWoken );
+                }
+                else
+                {
+                    ( void ) xTaskNotifyGiveIndexed( xBatch[ i ], configPICO_SYNC_NOTIFY_INDEX );
+                }
+            }
+
+            if( xMoreWaiters != pdFALSE )
+            {
+                ulSave = spin_lock_blocking( pxSpinLock );
+            }
+        } while( xMoreWaiters != pdFALSE );
+
+        if( xFromISR != pdFALSE )
+        {
+            portYIELD_FROM_ISR( xHigherPriorityTaskWoken );
+        }
+    }
+
+/**
+ * @brief Block on ulLockNum's wait list, having been enqueued under its spin lock.
+ *
+ * The spin lock must be held on entry and is released here; it is re-taken briefly afterwards to
+ * unlink. Returns pdTRUE if a notification arrived, pdFALSE on timeout.
+ */
+    static BaseType_t prvPortSyncWait( struct lock_core * pxLock,
+                                       uint32_t ulLockNum,
+                                       uint32_t ulSave,
+                                       TickType_t xTicksToWait )
+    {
+        spin_lock_t * pxSpinLock = pxLock->spin_lock;
+        PortSyncWaiter_t xWaiter;
+        uint32_t ulNotified;
+
+        prvPortSyncEnqueue( ulLockNum, &xWaiter, pxLock );
+        spin_unlock( pxSpinLock, ulSave );
+
+        /* Clear-on-exit: a surplus count would only cause a spurious return later, which the SDK
+         * contract permits, but resetting keeps it from accumulating. Nothing is lost by it — the
+         * caller re-checks its condition under the spin lock and comes back if it must. */
+        ulNotified = ulTaskNotifyTakeIndexed( configPICO_SYNC_NOTIFY_INDEX, pdTRUE, xTicksToWait );
+
+        ulSave = spin_lock_blocking( pxSpinLock );
+        prvPortSyncDequeue( ulLockNum, &xWaiter );
+        spin_unlock( pxSpinLock, ulSave );
+
+        return ( ulNotified != 0 ) ? pdTRUE : pdFALSE;
     }
 
     void vPortLockInternalSpinUnlockWithWait( struct lock_core * pxLock,
@@ -2559,48 +2774,28 @@ BaseType_t xPortIsInsideInterrupt( void )
              * should always wake up from a corresponding call to vPortLockInternalSpinUnlockWithNotify
              * that happens after this method is called.
              *
-             * The moment that we unlock the spin lock, we need to be sure that
-             * there is no way that we end up blocking in xEventGroupWaitBits,
-             * despite the fact that other tasks can now run, if the corresponding
-             * unlock has occurred.
+             * The moment we unlock the spin lock, other tasks can run, so we must be sure that a
+             * notify occurring from here on cannot be missed. Earlier RP2xxx ports tried to hold
+             * interrupts off until the task had actually blocked, hooking the re-enable inside the
+             * kernel wait call; that was a hack, and interrupts were re-enabled at other points in
+             * that call anyway.
              *
-             * Previously the RP2xxx ports used to attempt to disable IRQs until the
-             * task actually (potentially) became blocked by hooking the IRQ re-enable
-             * when xEventGroupWaitBits completes (or switches tasks), but this
-             * was a broken hack, in that IRQs are re-enabled at other points during
-             * that call.
-             *
-             * This deferred IRQ enable is not actually needed, because all we
-             * care about is that:
-             *
-             * Even in the presence of other tasks acquiring then releasing
-             * the lock, between the interrupt_enable and the xEventGroupWaitBits,
-             * the corresponding bit will still be set.
-             *
-             * This is the case, even any intervening blocked lock (which
-             * clears the event bit) will need to unlock it before we proceed,
-             * which will set the event bit again.
-             *
-             * The multiplexing down of multiple spin lock numbers to fewer
-             * event bits does not cause a possible race condition,
-             * but it does mean that a task waiting for lock A can be
-             * blocked by a task B which owns another lock.
-             *
-             * This could be fixed by using an array of event groups, however
-             * since the SDK spin locks are generally intended for very short
-             * term usage anyway, and rarely nested except in exotic cases
-             * like video output, we'll leave it as one event group for now
-             */
-            spin_unlock( pxLock->spin_lock, ulSave);
-            xEventGroupWaitBits( xEventGroup, prvGetEventGroupBit( pxLock->spin_lock ),
-                                 pdTRUE, pdFALSE, portMAX_DELAY );
+             * The mechanism below removes the need for it: this task is already linked into the
+             * lock's wait list, and it was linked there under the very spin lock the caller used to
+             * test its condition. A notify racing with us therefore either has not yet taken the
+             * lock — in which case it will find us on the list — or has already taken us off it and
+             * incremented our notification value, in which case the wait below returns at once.
+             * There is no window in between, because a task notification is per-task state rather
+             * than a bit shared with unrelated waiters. */
+            ( void ) prvPortSyncWait( pxLock, spin_lock_get_num( pxLock->spin_lock ),
+                                      ulSave, portMAX_DELAY );
         }
     }
 
     void vPortLockInternalSpinUnlockWithNotify( struct lock_core * pxLock,
                                                 uint32_t ulSave )
     {
-        EventBits_t uxBits = prvGetEventGroupBit( pxLock->spin_lock );
+        uint32_t ulLockNum = spin_lock_get_num( pxLock->spin_lock );
 
         if( portIS_FREE_RTOS_CORE() )
         {
@@ -2608,18 +2803,12 @@ BaseType_t xPortIsInsideInterrupt( void )
                 /* signal an event in case a regular core is waiting */
                 __sev();
             #endif
-            spin_unlock( pxLock->spin_lock, ulSave );
 
-            if( !portCHECK_IF_IN_ISR() )
-            {
-                xEventGroupSetBits( xEventGroup, uxBits );
-            }
-            else
-            {
-                BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-                xEventGroupSetBitsFromISR( xEventGroup, uxBits, &xHigherPriorityTaskWoken );
-                portYIELD_FROM_ISR( xHigherPriorityTaskWoken );
-            }
+            /* Takes the waiters off the list while the lock is still held and releases it before
+             * notifying, so a notify can neither miss a waiter that enqueued under this lock nor
+             * touch a node after its owner has been woken. */
+            prvPortSyncNotify( pxLock->spin_lock, ulLockNum, pxLock, ulSave,
+                               portCHECK_IF_IN_ISR() ? pdTRUE : pdFALSE );
         }
         else
         {
@@ -2628,15 +2817,16 @@ BaseType_t xPortIsInsideInterrupt( void )
                 if( pxCrossCoreSpinLock != pxLock->spin_lock )
                 {
                     spin_lock_unsafe_blocking( pxCrossCoreSpinLock );
-                    uxCrossCoreEventBits |= uxBits;
+                    ulCrossCoreLockMask |= ( 1u << ulLockNum );
                     spin_unlock_unsafe( pxCrossCoreSpinLock );
                 }
                 else
                 {
-                    uxCrossCoreEventBits |= uxBits;
+                    ulCrossCoreLockMask |= ( 1u << ulLockNum );
                 }
 
-                /* This causes doorbell irq on the other (FreeRTOS) core which will do the set the event bits */
+                /* This causes a doorbell irq on the other (FreeRTOS) core, which will notify the
+                 * waiters of every lock flagged in the mask */
                 if ( cDoorbellNum >= 0 )
                 {
                     multicore_doorbell_set_other_core(cDoorbellNum);
@@ -2664,15 +2854,15 @@ BaseType_t xPortIsInsideInterrupt( void )
             configASSERT( portIS_FREE_RTOS_CORE() );
 
             TickType_t uxTicksToWait = prvGetTicksToWaitBefore( uxUntil );
+            BaseType_t xBlocked = pdFALSE;
 
             if( uxTicksToWait )
             {
-                /* See comment in vPortLockInternalSpinUnlockWithWait for detail
-                 * about possible race conditions */
-                spin_unlock( pxLock->spin_lock, ulSave );
-                xEventGroupWaitBits( xEventGroup,
-                                     prvGetEventGroupBit( pxLock->spin_lock ), pdTRUE,
-                                     pdFALSE, uxTicksToWait );
+                /* Same wait-list mechanism as vPortLockInternalSpinUnlockWithWait(); see there.
+                 * Only the bound differs. */
+                ( void ) prvPortSyncWait( pxLock, spin_lock_get_num( pxLock->spin_lock ),
+                                          ulSave, uxTicksToWait );
+                xBlocked = pdTRUE;
             }
             else
             {
@@ -2685,8 +2875,18 @@ BaseType_t xPortIsInsideInterrupt( void )
             }
             else
             {
-                /* We do not want to hog the core */
-                portYIELD();
+                /* Yield only if we did not block. Upstream yields unconditionally ("we do not want
+                 * to hog the core"), which made sense while the wait could return without ever
+                 * descheduling. It no longer can: when uxTicksToWait was non-zero, prvPortSyncWait()
+                 * has already given up the core and come back on a notification, so the yield adds a
+                 * full PendSV round trip that switches to nobody. 
+                 * The uxTicksToWait == 0 case still yields, which is the case the original comment was
+                 * about. */
+                if( xBlocked == pdFALSE )
+                {
+                    portYIELD();
+                }
+
                 /* We aren't sure if we've reached the timeout yet; the caller will check */
                 return false;
             }
@@ -2703,18 +2903,9 @@ BaseType_t xPortIsInsideInterrupt( void )
                 pxCrossCoreSpinLock = spin_lock_instance( next_striped_spin_lock_num() );
             #endif /* configNUMBER_OF_CORES == 1 */
 
-            /* The event group is not used prior to scheduler init, but is initialized
-             * here to since it logically belongs with the spin lock */
-            #if ( configSUPPORT_STATIC_ALLOCATION == 1 )
-                xEventGroup = xEventGroupCreateStatic( &xStaticEventGroup );
-            #else
-
-                /* Note that it is slightly dubious calling this here before the scheduler is initialized,
-                 * however the only thing it touches is the allocator which then calls vPortEnterCritical
-                 * and vPortExitCritical, and allocating here saves us checking the one time initialized variable in
-                 * some rather critical code paths */
-                xEventGroup = xEventGroupCreate();
-            #endif /* configSUPPORT_STATIC_ALLOCATION */
+            /* The wait lists need no construction — they are statically zero-initialised, and
+             * nothing else is required, so unlike the event group this replaced there is no kernel
+             * object to create before the scheduler exists. */
         }
     #endif /* if ( configSUPPORT_PICO_SYNC_INTEROP == 1 ) */
 #endif /* configSUPPORT_PICO_SYNC_INTEROP */

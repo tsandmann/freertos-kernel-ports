@@ -1,0 +1,179 @@
+# CLAUDE.md
+
+## What this repository is
+
+A **fork of FreeRTOS' Community-Supported-Ports** repo.
+Upstream is `FreeRTOS/FreeRTOS-Kernel-Community-Supported-Ports`; the `main` branch tracks it
+unmodified, `rp2350_ntz` is the branch the consumer pins.
+
+It is a **collection of vendored port sources, not a buildable project** — there is no top-level
+build, no test suite, and no CI (`.github/` holds only policy documents). Every directory is
+individually licensed (`LICENSE.md` per port; the root `LICENSE.md` is only a default for
+contributions after 2025-11-04).
+
+Ports present: `GCC/{RP2350_ARM_NTZ, RP2350_RISC-V, RISC-V, RISC-V_XUANTIE_C908,
+RISC-V_RV32_SMP_QEMU_VIRT, CORTEX_A9_Zynq7000, CORTEX_A53_64-bit_UltraScale_MPSoC, TriCore_38xa,
+MSP430FR5969}`, `CCRH/RH850_F1KM_S4`, `CCS/C2000_C28x`, `Z88DK/Z180`, `RISC-V_RV32_MPU`.
+
+**Only `GCC/RP2350_ARM_NTZ` is modified.** Everything else is dead weight
+carried along with upstream — do not touch it, and do not "fix" it while working on the RP2350 port.
+
+## Local modifications (the reason this fork exists)
+
+Seven fixes on top of upstream, all in `GCC/RP2350_ARM_NTZ/non_secure/` (plus a README tweak).
+
+1. **`freertos_sdk_config.h` — `extern "C"` guards.** The port declares its SDK-interop hooks
+   (`ulPortLockGetCurrentOwnerId`, `xPortSyncInternalYieldUntilBefore`, …) without linkage guards.
+   `library.cmake` feeds this header into *every* TU via `PICO_CONFIG_RTOS_ADAPTER_HEADER`, so
+   without the guard C++ TUs mangle the names and the link fails.
+2. **`portasm.c` — `.ltorg` after `SVC_Handler`.** The handler ends with
+   `ldr r1, =vPortSVCHandler_C` / `bx r1`; without an explicit literal pool the assembler defers it
+   to the end of the section, which under whole-image LTO lands beyond the Thumb-2 `ldr` literal
+   range → *"Error: offset out of range"*. Same class of bug as the SDK's
+   `pico_thread_local-ltorg-lto.patch`.
+3. **`port.c` — the pico_sync interop dropped notifications; now uses per-lock wait lists.**
+   Upstream parks waiters on one event group that maps every SDK spin lock onto ≤ 24 bits
+   (`spin_lock_get_num() % 24`) and *consumes* the bit (`xClearOnExit = pdTRUE`). Between a waiter's
+   `spin_unlock()` and its `xEventGroupWaitBits()` a colliding waiter can be woken and clear that
+   bit, dropping this waiter's notification. With `portMAX_DELAY` the loss is permanent: the SDK
+   primitive keeps the permit it already handed over (`sem->permits` stays 1) while the task sleeps
+   forever. Symptom: a task in `eBlocked` on the *suspended* list (wake tick 0) whose semaphore held
+   a free permit.
+
+   **The bit is shared state, so no arrangement of it closes the window** — a task cannot enqueue
+   itself on the event group while still holding the spin lock under which it checked the caller's
+   condition.
+
+   The port now keeps **one wait list per spin lock** (`pxPortSyncWaitLists[NUM_SPIN_LOCKS]`, 128 B)
+   and parks each waiter on a **direct task notification**. A notification is per-task state with a
+   counter, not a shared bit, so the window disappears: the waiter links a stack-allocated node into
+   the list *under the very spin lock the caller used to test its condition*, releases it, and only
+   then waits — a notify landing in between has already bumped the counter, so
+   `ulTaskNotifyTakeIndexed()` returns at once. Node lifetime is handled by copying the task handles
+   out under the lock and notifying with it released (`prvPortSyncNotify()`): a notifier never
+   dereferences a node after publishing it, and a waiter always unlinks under the lock before
+   returning. Notifying with the lock released also keeps the *striped → SMP* lock ordering out of
+   the port, same reason as before.
+   The index is `configPICO_SYNC_NOTIFY_INDEX` (`rp2040_config.h`, defaults to the last array
+   entry). **It must be free on every task**, since malloc and stdio can block in an SDK primitive —
+   the consumer sets `configTASK_NOTIFICATION_ARRAY_ENTRIES` accordingly.
+
+   Fixed at the same time: the ISR notify path used `xEventGroupSetBitsFromISR()`, i.e.
+   `xTimerPendFunctionCallFromISR()` — the wake-up was deferred to the timer service task and was 
+   silently dropped when the timer queue was full, a return value the port never checked. 
+   Now `vTaskNotifyGiveIndexedFromISR()`.
+
+   **Not a regression of this port** — the same code is in the RP2040 port of the upstream kernel
+   and in the raspberrypi fork's RP2350 port, introduced in kernel commit `fb6e5f026`
+   (2024-07-31, *"RP2040 Updates: … Fix SDK pico_sync…"*), which dropped the older ports' deferred
+   interrupt enable. Worth reporting upstream. 
+
+   **Untested path:** the `configNUMBER_OF_CORES == 1` cross-core branch (`uxCrossCoreEventBits`
+   became a per-lock mask) is compile-time excluded on this SMP build.
+
+4. **`portmacro.h` — the BASEPRI mask helpers are inlined.** `portDISABLE_INTERRUPTS()` and the
+   `_FROM_ISR` mask macros routed through `ulSetInterruptMask()` / `vClearInterruptMask()`, which
+   `portasm.c` defines as `__asm` bodies ending in their own `bx lr` — **LTO can never inline
+   those**, so every critical section paid a `bl` into flash plus the return. They are
+   out-of-line only for the MPU build, which this port does not support (`configENABLE_MPU 0` is
+   required — that is the *NTZ*). The kernel's own ARMv7-M port inlines the same operation.
+
+   Two traps:
+   - Under SMP the `_FROM_ISR` macros come from `portmacrocommon.h`, which `portmacro.h` includes
+     *before* this block, and only the single-core branch overrides them. Without an explicit
+     `#undef` the change misses `vTaskEnterCritical()` — where most of the calls are.
+   - The operand form is load-bearing: the new priority must be an `"i"` immediate in its **own
+     output register**, as in the ARMv7-M port. Passing it as an `"r"` input lets the compiler
+     share a register with the `"=r"` output (inputs count as consumed once an output is written,
+     and the `mrs` writes before the `msr` reads), which yields
+     `movs r3,#16 / mrs r3,BASEPRI / msr BASEPRI,r3` — the old value restored instead of the mask
+     raised, so every critical section runs with interrupts enabled.
+
+5. **`port.c` — the timed pico_sync wait no longer yields on the success path.**
+   `xPortLockInternalSpinUnlockWithBestEffortWaitOrTimeout()` ended with an unconditional
+   `portYIELD()` ("we do not want to hog the core") on the branch taken when the wait returned
+   *early*, i.e. on every successful timed acquire — after `prvPortSyncWait()` had already given up
+   the core and been scheduled back. Where the woken task is the only runnable one at its priority
+   that is a full PendSV round trip switching to nobody. Now it yields only when `uxTicksToWait` 
+   was zero and no blocking happened, which is the case the comment was about. 
+   Not a correctness fix — callers loop and re-check under the spin lock either way.
+
+6. **`port.c` — the pico_sync wait list no longer cross-wakes unrelated primitives.**
+   The list fix 3 introduced is keyed on the spin-lock *number*, and `prvPortSyncNotify()` woke
+   everything on it. One list per spin lock is not one list per primitive: `sem_init()`,
+   `mutex_init()` and `queue_init()` all draw from `next_striped_spin_lock_num()`, which hands out
+   **eight** locks (`PICO_SPINLOCK_ID_STRIPED_FIRST..LAST`) round-robin across the whole firmware, so
+   which primitives share one is decided by construction order and is re-rolled by any edit anywhere.
+
+   A release on one primitive therefore woke every task blocked on every *other* primitive on that
+   stripe. Each re-checks its own condition, fails and blocks again — and since the SDK's acquire
+   paths are `do { … } while (true)` loops, that is a full extra block/wake round each, run on the
+   notifier's core.
+
+   Waiters now record the `lock_core` they wait on and the notify skips non-matching nodes. Safe
+   because every SDK primitive pairs wait and notify on the same `lock_core` (`&sem->core`,
+   `&mtx->core`, `&q->core`, `&sleep_notifier`) — stricter than the SDK's own default (a global
+   `__sev()`), never looser. **`xMoreWaiters` had to change meaning** to "more *matching* waiters",
+   otherwise a foreign waiter makes the notify loop spin forever. The cross-core path passes `NULL`
+   ("wake all"): it is handed lock numbers out of a bitmask and cannot name a primitive.
+
+7. **`port.c` / `README.md` — `configUSE_TICKLESS_IDLE 1` now compiles and drives the SysTick
+   backend.** The inherited generic ARMv8-M `vPortSetupTimerInterrupt()` computed the tickless
+   constants from `configSYSTICK_CLOCK_HZ` / `configCPU_CLOCK_HZ`, and this port defines neither
+   (the regular tick path loads the SysTick straight from `clock_get_hz(clk_sys)`), so tickless
+   never built. The three run-time variables are now derived from `clock_get_hz(clk_sys)` too; since
+   the SysTick runs from the core clock, the stopped-timer compensation ratio collapses to 1. Also
+   adds a non-tick-core early-out at the top of `vPortSuppressTicksAndSleep()` (only `configTICK_CORE`
+   owns a SysTick). The function stays `__attribute__((weak))`, so the consumer replaces the whole
+   SysTick backend with its own free-running-timer version purely by defining a strong symbol. 
+   Independent of the other fixes.
+
+   **Still a consumer responsibility, not fixed here:** the kernel's own `prvGetExpectedIdleTime()`
+   is dead under SMP (the N idle tasks live permanently in the idle-priority ready list, so its
+   `length > 1` test always yields 0). A consumer must compute an SMP-aware expected idle time and
+   call `portSUPPRESS_TICKS_AND_SLEEP()` from an idle hook — the kernel never enters the low-power
+   path on its own.
+
+## GCC/RP2350_ARM_NTZ architecture
+
+An SMP FreeRTOS port for the RP2350's dual Cortex-M33F, derived from the kernel's ARMv8-M port plus
+Raspberry Pi's RP2040 SMP layer. `configENABLE_MPU=0`, `configENABLE_TRUSTZONE=0`,
+`configRUN_FREERTOS_SECURE_ONLY=1` are the only supported combination (hence *NTZ*). Requires
+kernel ≥ V11.2.0 (SMP lock macros take `xCoreID`) and pico-sdk ≥ 2.0.0.
+
+- `non_secure/port.c`, `portasm.c` — the port proper. `LIB_PICO_MULTICORE` gates the multicore paths;
+  `portGET_CORE_ID()` maps to `get_core_num()` when `configNUMBER_OF_CORES != 1`.
+- `non_secure/rp2040_config.h` — port-level knobs (`configSUPPORT_PICO_SYNC_INTEROP`,
+  `configSUPPORT_PICO_TIME_INTEROP`, `configTICK_CORE`, `configSMP_SPINLOCK_0/1`,
+  `configUSE_DYNAMIC_EXCEPTION_HANDLERS`). Distinct from the app's `FreeRTOSConfig.h`.
+- `non_secure/freertos_sdk_config.h` — injected into every SDK TU; this is what makes SDK
+  `pico_sync` primitives and `sleep_*` interoperate with FreeRTOS tasks.
+- `library.cmake` — defines the INTERFACE targets `FreeRTOS-Kernel-Core`, `FreeRTOS-Kernel`
+  (adds `FREE_RTOS_KERNEL_SMP=1`, links `pico_multicore`/`hardware_clocks`/`hardware_exception`),
+  `FreeRTOS-Kernel-Static`, and `FreeRTOS-Kernel-Heap1..5`. Kernel sources come from
+  `${FREERTOS_KERNEL_PATH}`, port sources from this directory.
+- `CMakeLists.txt` — runs `library.cmake` either immediately (SDK already initialised) or via
+  `PICO_SDK_POST_LIST_FILES`.
+- `mpu_wrappers_v2_asm.c`, `portmacro.h`, `portmacrocommon.h`, `portasm.h` — vendored from the kernel's
+  ARMv8-M port.
+
+### How the consumer wires it up
+
+Set `FREERTOS_KERNEL_PATH` and `FREERTOS_PORT_PATH` explicitly and call 
+`add_subdirectory(${FREERTOS_PORT_PATH} FreeRTOS-Kernel)`, then appends `FRAMEWORK_CONFIG_DIR` 
+to `FreeRTOS-Kernel`'s INTERFACE includes so every TU sees the app's `FreeRTOSConfig.h`. 
+The port's own `FREERTOS_KERNEL_PATH` fallback (`${CMAKE_CURRENT_LIST_DIR}/../../../../..`) assumes 
+the port sits *inside* the kernel tree at `portable/ThirdParty/Community-Supported-Ports/` and is wrong
+for this layout — never rely on it. The bundled `pico_sdk_import.cmake` / `FreeRTOS_Kernel_import.cmake`
+are likewise unused here.
+
+Building and flashing happens exclusively from the consuming project. Nothing in this repository can be
+compiled standalone, so a change here is only verified by a full LTO build of the consumer.
+
+## Conventions
+
+- **Treat everything as vendored.** Prefer the smallest possible diff against upstream; a local fix
+  that could live in the consumer instead of here should live there. Every line added here is a line
+  to re-apply on the next upstream sync.
+- Vendored code keeps FreeRTOS/Amazon formatting and C89-style comments — match the surrounding file.
+- Do not add a `.clang-format` to this repo.

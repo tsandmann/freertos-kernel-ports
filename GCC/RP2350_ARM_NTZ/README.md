@@ -62,6 +62,22 @@ Some additional `config` options are defined [here](include/rp2040_config.h) whi
 
 ## Known Limitations
 
-- Tickless idle has not currently been tested, and is likely non-functiona
+- Tickless idle (`configUSE_TICKLESS_IDLE 1`) now compiles and drives the SysTick backend: the
+  generic ARMv8-M `vPortSetupTimerInterrupt()` referenced `configSYSTICK_CLOCK_HZ` /
+  `configCPU_CLOCK_HZ`, neither of which this port defines, so it previously failed to build. The
+  constants are now derived from `clock_get_hz(clk_sys)`, the same source the runtime SysTick LOAD
+  uses. Note that under SMP the kernel's own `prvGetExpectedIdleTime()` returns 0 (the idle tasks
+  live permanently in the idle-priority ready list), so the kernel never enters the low-power path
+  on its own — a consumer must supply an SMP-aware expected-idle-time and call
+  `portSUPPRESS_TICKS_AND_SLEEP()` from an idle hook itself. `vPortSuppressTicksAndSleep()` returns
+  immediately when called on a non-tick core, and is `__attribute__((weak))` so a consumer can
+  replace the SysTick backend with its own (e.g. a free-running hardware timer) without a further
+  port change
+- The `pico_sync` interop parks waiting tasks on a direct task notification, using one wait
+  list per spin lock. The index is `configPICO_SYNC_NOTIFY_INDEX` (see
+  [include/rp2040_config.h](include/rp2040_config.h)); it defaults to the last entry of the
+  notification array and must not be used for anything else on a task that can block in an
+  SDK synchronisation primitive — which in practice means any task, as `malloc` and stdio
+  can reach one. Size `configTASK_NOTIFICATION_ARRAY_ENTRIES` accordingly
 - There is no TrustZone version
 - There is no support for enabling MPU for user/handler mode within FreeRTOS
