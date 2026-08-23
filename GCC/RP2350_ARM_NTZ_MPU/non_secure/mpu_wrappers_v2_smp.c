@@ -515,6 +515,128 @@
     #endif /* ( configSUPPORT_STATIC_ALLOCATION == 1 ) && ( configNUMBER_OF_CORES > 1 ) && ( configUSE_CORE_AFFINITY == 1 ) */
 /*-----------------------------------------------------------*/
 
+/* The restricted pair below is what stage B runs on: xTaskCreateRestricted[Static]() is the only
+ * kernel entry point that takes a MemoryRegion_t table, and the AffinitySet spellings are the only
+ * ones that also pin the task to a core. Upstream wraps the two plain forms (mpu_wrappers_v2.c:1771
+ * and :1817) but not these, for the same reason it misses the four above: the SMP task API arrived
+ * in V11.3.0 and the wrapper layer was not extended with it.
+ *
+ * Unlike MPU_xTaskCreate() and its siblings, these deliberately do NOT apply
+ * portFORCE_TASK_PRIVILEGE. Creating an unprivileged task is exactly their purpose, so
+ * pxTaskDefinition->uxPriority is taken as delivered -- see the portFORCE_TASK_PRIVILEGE block
+ * above, which makes the same exception for the two plain restricted forms.
+ *
+ * Note the parameter order: task.h puts uxCoreAffinityMask BETWEEN the definition and the out
+ * parameter here, whereas xTaskCreateAffinitySet() appends it before pxCreatedTask. That is
+ * upstream's inconsistency, mirrored rather than corrected so the rename in portmacro.h stays a
+ * plain one. */
+
+    #if ( ( configSUPPORT_DYNAMIC_ALLOCATION == 1 ) && ( configNUMBER_OF_CORES > 1 ) && ( configUSE_CORE_AFFINITY == 1 ) )
+
+        BaseType_t MPU_xTaskCreateRestrictedAffinitySet( const TaskParameters_t * const pxTaskDefinition,
+                                                         UBaseType_t uxCoreAffinityMask,
+                                                         TaskHandle_t * pxCreatedTask ) PRIVILEGED_FUNCTION;
+
+/* Model: MPU_xTaskCreateRestricted() in mpu_wrappers_v2.c, plus the affinity mask. */
+        BaseType_t MPU_xTaskCreateRestrictedAffinitySet( const TaskParameters_t * const pxTaskDefinition,
+                                                         UBaseType_t uxCoreAffinityMask,
+                                                         TaskHandle_t * pxCreatedTask ) /* PRIVILEGED_FUNCTION */
+        {
+            BaseType_t xReturn = pdFAIL;
+            int32_t lIndex;
+            TaskHandle_t xInternalTaskHandle = NULL;
+
+            lIndex = MPU_GetFreeIndexInKernelObjectPool();
+
+            if( lIndex != -1 )
+            {
+                xReturn = xTaskCreateRestrictedAffinitySet( pxTaskDefinition, uxCoreAffinityMask,
+                                                            &( xInternalTaskHandle ) );
+
+                if( ( xReturn == pdPASS ) && ( xInternalTaskHandle != NULL ) )
+                {
+                    MPU_StoreTaskHandleAtIndex( lIndex, xInternalTaskHandle );
+
+                    #if ( configENABLE_ACCESS_CONTROL_LIST == 1 )
+                    {
+                        /* By default, an unprivileged task has access to itself. */
+                        if( ( pxTaskDefinition->uxPriority & portPRIVILEGE_BIT ) == 0 )
+                        {
+                            vPortGrantAccessToKernelObject( xInternalTaskHandle, lIndex );
+                        }
+                    }
+                    #endif
+
+                    if( pxCreatedTask != NULL )
+                    {
+                        *pxCreatedTask = ( TaskHandle_t ) CONVERT_TO_EXTERNAL_INDEX( lIndex );
+                    }
+                }
+                else
+                {
+                    MPU_SetIndexFreeInKernelObjectPool( lIndex );
+                }
+            }
+
+            return xReturn;
+        }
+
+    #endif /* ( configSUPPORT_DYNAMIC_ALLOCATION == 1 ) && ( configNUMBER_OF_CORES > 1 ) && ( configUSE_CORE_AFFINITY == 1 ) */
+/*-----------------------------------------------------------*/
+
+    #if ( ( configSUPPORT_STATIC_ALLOCATION == 1 ) && ( configNUMBER_OF_CORES > 1 ) && ( configUSE_CORE_AFFINITY == 1 ) )
+
+        BaseType_t MPU_xTaskCreateRestrictedStaticAffinitySet( const TaskParameters_t * const pxTaskDefinition,
+                                                               UBaseType_t uxCoreAffinityMask,
+                                                               TaskHandle_t * pxCreatedTask ) PRIVILEGED_FUNCTION;
+
+/* Model: MPU_xTaskCreateRestrictedStatic() in mpu_wrappers_v2.c, plus the affinity mask. */
+        BaseType_t MPU_xTaskCreateRestrictedStaticAffinitySet( const TaskParameters_t * const pxTaskDefinition,
+                                                               UBaseType_t uxCoreAffinityMask,
+                                                               TaskHandle_t * pxCreatedTask ) /* PRIVILEGED_FUNCTION */
+        {
+            BaseType_t xReturn = pdFAIL;
+            int32_t lIndex;
+            TaskHandle_t xInternalTaskHandle = NULL;
+
+            lIndex = MPU_GetFreeIndexInKernelObjectPool();
+
+            if( lIndex != -1 )
+            {
+                xReturn = xTaskCreateRestrictedStaticAffinitySet( pxTaskDefinition, uxCoreAffinityMask,
+                                                                  &( xInternalTaskHandle ) );
+
+                if( ( xReturn == pdPASS ) && ( xInternalTaskHandle != NULL ) )
+                {
+                    MPU_StoreTaskHandleAtIndex( lIndex, xInternalTaskHandle );
+
+                    #if ( configENABLE_ACCESS_CONTROL_LIST == 1 )
+                    {
+                        /* By default, an unprivileged task has access to itself. */
+                        if( ( pxTaskDefinition->uxPriority & portPRIVILEGE_BIT ) == 0 )
+                        {
+                            vPortGrantAccessToKernelObject( xInternalTaskHandle, lIndex );
+                        }
+                    }
+                    #endif
+
+                    if( pxCreatedTask != NULL )
+                    {
+                        *pxCreatedTask = ( TaskHandle_t ) CONVERT_TO_EXTERNAL_INDEX( lIndex );
+                    }
+                }
+                else
+                {
+                    MPU_SetIndexFreeInKernelObjectPool( lIndex );
+                }
+            }
+
+            return xReturn;
+        }
+
+    #endif /* ( configSUPPORT_STATIC_ALLOCATION == 1 ) && ( configNUMBER_OF_CORES > 1 ) && ( configUSE_CORE_AFFINITY == 1 ) */
+/*-----------------------------------------------------------*/
+
     #if ( ( configNUMBER_OF_CORES > 1 ) && ( configUSE_CORE_AFFINITY == 1 ) )
 
         void MPU_vTaskCoreAffinitySet( const TaskHandle_t xTask,

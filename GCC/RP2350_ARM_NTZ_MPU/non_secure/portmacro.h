@@ -304,8 +304,8 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
  * it covers. Guard and mechanism are copied from mpu_wrappers.h; MPU_WRAPPERS_INCLUDED_FROM_API_FILE
  * is what keeps tasks.c (and mpu_wrappers_v2_smp.c itself) seeing the real functions.
  *
- * The guards match task.h's own guards for these four declarations, so a configuration that does
- * not declare them does not get a dangling rename either. */
+ * The guards match task.h's own guards for each declaration, so a configuration that does not
+ * declare one does not get a dangling rename for it either. */
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) && !defined( MPU_WRAPPERS_INCLUDED_FROM_API_FILE ) )
 
     #if ( ( configSUPPORT_DYNAMIC_ALLOCATION == 1 ) && ( configNUMBER_OF_CORES > 1 ) && ( configUSE_CORE_AFFINITY == 1 ) )
@@ -319,6 +319,17 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
     #if ( ( configNUMBER_OF_CORES > 1 ) && ( configUSE_CORE_AFFINITY == 1 ) )
         #define vTaskCoreAffinitySet            MPU_vTaskCoreAffinitySet
         #define vTaskCoreAffinityGet            MPU_vTaskCoreAffinityGet
+    #endif
+
+    /* The restricted pair: the entry points a task needs to be created unprivileged AND pinned to a
+     * core, i.e. what stage B uses. mpu_wrappers.h renames the two plain restricted forms but knows
+     * nothing of the AffinitySet spellings either. */
+    #if ( ( configSUPPORT_DYNAMIC_ALLOCATION == 1 ) && ( configNUMBER_OF_CORES > 1 ) && ( configUSE_CORE_AFFINITY == 1 ) )
+        #define xTaskCreateRestrictedAffinitySet          MPU_xTaskCreateRestrictedAffinitySet
+    #endif
+
+    #if ( ( configSUPPORT_STATIC_ALLOCATION == 1 ) && ( configNUMBER_OF_CORES > 1 ) && ( configUSE_CORE_AFFINITY == 1 ) )
+        #define xTaskCreateRestrictedStaticAffinitySet    MPU_xTaskCreateRestrictedStaticAffinitySet
     #endif
 
 #endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) && !MPU_WRAPPERS_INCLUDED_FROM_API_FILE */

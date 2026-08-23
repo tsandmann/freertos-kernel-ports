@@ -26,14 +26,17 @@ What differs from the sibling port:
  * `mpu_wrappers_v2_smp.c` / `mpu_wrappers_smp.h` (**new files, no upstream counterpart**): the MPU
    wrappers for the SMP task API. FreeRTOS V11.3.0 added `xTaskCreateAffinitySet()`,
    `vTaskCoreAffinitySet()` and `vTaskCoreAffinityGet()` without extending the MPU wrapper layer --
-   neither `mpu_wrappers.h` nor `mpu_wrappers_v2.c` mentions them, and neither contains a single
+   neither `mpu_wrappers.h` nor `mpu_wrappers_v2.c` mentions them, nor the two restricted
+   `AffinitySet` forms `task.h` declares alongside them, and neither contains a single
    occurrence of `configNUMBER_OF_CORES`. Under `configUSE_MPU_WRAPPERS_V1 == 0` a task created
    through those entry points therefore never enters `xKernelObjectPool`, and every wrapper that has
    to map its TCB back to an external handle returns NULL -- `xTaskGetCurrentTaskHandle()` included.
    The file `#include`s the upstream `mpu_wrappers_v2.c` to reach its `static` pool helpers and
-   appends the four missing wrappers, a resolver that also accepts the internal handles upstream
-   leaks out of `uxTaskGetSystemState()`, and `MPU_vPortRegisterKernelTasks()` for the kernel's own
-   idle and timer tasks. Full analysis in the file header.
+   appends the six missing wrappers -- the four above plus `xTaskCreateRestrictedAffinitySet()` and
+   `xTaskCreateRestrictedStaticAffinitySet()`, the pair an unprivileged task pinned to a core is
+   created through -- a resolver that also accepts the internal handles upstream leaks out of
+   `uxTaskGetSystemState()`, and `MPU_vPortRegisterKernelTasks()` for the kernel's own idle and timer
+   tasks. Full analysis in the file header.
  * `mpu_wrappers_v2_smp.c`: unless `portFORCE_TASK_PRIVILEGE` is 0, the task-creation wrappers OR
    `portPRIVILEGE_BIT` into `uxPriority`. Neither the pico-sdk nor the lwIP it vendors knows that
    bit, and both create tasks: `MPU_xTaskCreate()` *rejects* the missing bit (lwIP's
