@@ -754,20 +754,21 @@ PRIVILEGED_DATA volatile uint32_t ulCriticalNestings[ configNUMBER_OF_CORES ] = 
 
             configPOST_SLEEP_PROCESSING( xExpectedIdleTime );
 
-            /* Re-enable interrupts to allow the interrupt that brought the MCU
-             * out of sleep mode to execute immediately.  See comments above
-             * the cpsid instruction above. */
-            __asm volatile ( "cpsie i" ::: "memory" );
-            __asm volatile ( "dsb" );
-            __asm volatile ( "isb" );
-
-            /* Disable interrupts again because the clock is about to be stopped
-             * and interrupts that execute while the clock is stopped will increase
-             * any slippage between the time maintained by the RTOS and calendar
-             * time. */
-            __asm volatile ( "cpsid i" ::: "memory" );
-            __asm volatile ( "dsb" );
-            __asm volatile ( "isb" );
+            /* Upstream briefly re-enables interrupts here so that the one which ended
+             * the sleep runs before the bookkeeping below.  This port deliberately does
+             * not: interrupts stay masked until vTaskStepTick() further down has caught
+             * xTickCount up with the suppressed ticks.  An ISR taken before that point
+             * still sees the tick count frozen at the moment the sleep began -- and
+             * xTaskGetTickCountFromISR() hands that stale value straight to callers.
+             * xTimerResetFromISR() and its siblings pass it to the timer daemon as the
+             * command time, where prvInsertTimerInActiveList() reads a command older
+             * than one period as "expired while queued" and invokes the callback at
+             * once, so a software timer armed from a wake-up ISR loses its full period.
+             * Nothing is lost by the delay: the interrupt stays pending in the NVIC and
+             * is taken at the cpsie i that ends this function.  Holding it back also
+             * keeps it out of the window in which the tick clock is stopped, which is
+             * what the upstream comment on the second cpsid wanted in the first place.
+             */
 
             /* Disable the SysTick clock without reading the
              * portNVIC_SYSTICK_CTRL_REG register to ensure the

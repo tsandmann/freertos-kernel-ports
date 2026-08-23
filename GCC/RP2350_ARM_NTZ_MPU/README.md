@@ -1,0 +1,158 @@
+## Overview
+
+This directory is the **MPU variant** of the RP2350 SMP port in the sibling directory
+[`RP2350_ARM_NTZ`](../RP2350_ARM_NTZ). It is a fork, not a wrapper: the non-MPU port stays the
+default and is unaffected by anything here, and an upstream merge has to be carried into both
+directories.
+
+What differs from the sibling port:
+
+ * `portasm.c`: the `configENABLE_MPU == 1` branch of `vRestoreContextOfFirstTask()` and
+   `PendSV_Handler()` is SMP-aware. Upstream reads `pxCurrentTCB`, which does not exist under
+   `configNUMBER_OF_CORES > 1`; both now index `pxCurrentTCBs[]` by the CPUID, and
+   `vTaskSwitchContext()` is called with the core number in `r0`. Same literal-pool pattern the
+   non-MPU branch already used.
+ * `portasm.c` / `portmacrocommon.h` / `port.c`: the DCP (double coprocessor) accumulator is saved
+   and restored in the MPU branch too. The non-MPU branch keeps it on the task stack; the MPU branch
+   stores the context in the TCB, so the six words are appended to `MAX_CONTEXT_SIZE`
+   (`portDCP_CONTEXT_SIZE`) and written between the task's `r4-r11` and the hardware-saved frame.
+   Without this every context switch corrupts in-flight `double` arithmetic.
+ * `portmacro.h`: the inlined `ulPortSetInterruptMaskInline()` / `vPortClearInterruptMaskInline()`
+   are kept only for `configENABLE_MPU == 0`; the MPU build uses the out-of-line
+   `ulSetInterruptMask()` / `vClearInterruptMask()` from `portasm.c`, which live in the
+   `privileged_functions` section.
+ * `portmacro.h`: `portSIO_BASE` -- the base address `portasm.c` reads the CPUID from. Defaults to
+   the secure `SIO_BASE`; a Non-secure build would point it at `SIO_NONSEC_BASE`.
+ * `mpu_wrappers_v2_smp.c` / `mpu_wrappers_smp.h` (**new files, no upstream counterpart**): the MPU
+   wrappers for the SMP task API. FreeRTOS V11.3.0 added `xTaskCreateAffinitySet()`,
+   `vTaskCoreAffinitySet()` and `vTaskCoreAffinityGet()` without extending the MPU wrapper layer --
+   neither `mpu_wrappers.h` nor `mpu_wrappers_v2.c` mentions them, and neither contains a single
+   occurrence of `configNUMBER_OF_CORES`. Under `configUSE_MPU_WRAPPERS_V1 == 0` a task created
+   through those entry points therefore never enters `xKernelObjectPool`, and every wrapper that has
+   to map its TCB back to an external handle returns NULL -- `xTaskGetCurrentTaskHandle()` included.
+   The file `#include`s the upstream `mpu_wrappers_v2.c` to reach its `static` pool helpers and
+   appends the four missing wrappers, a resolver that also accepts the internal handles upstream
+   leaks out of `uxTaskGetSystemState()`, and `MPU_vPortRegisterKernelTasks()` for the kernel's own
+   idle and timer tasks. Full analysis in the file header.
+ * `mpu_wrappers_v2_smp.c`: unless `portFORCE_TASK_PRIVILEGE` is 0, the task-creation wrappers OR
+   `portPRIVILEGE_BIT` into `uxPriority`. Neither the pico-sdk nor the lwIP it vendors knows that
+   bit, and both create tasks: `MPU_xTaskCreate()` *rejects* the missing bit (lwIP's
+   `sys_thread_new()` then panics with "task creation failed") while `MPU_xTaskCreateStatic()` does
+   not check it and creates an unprivileged task that faults on its first global. Forcing has to
+   happen in the wrapper, not in `pxPortInitialiseStack()`, which runs only after the rejection.
+   `xTaskCreateRestricted[Static]()` is deliberately left alone -- it neither checks nor forces the
+   bit, and it is the only entry point taking a MemoryRegion_t table, so unprivileged tasks go
+   through it and do not need this switch turned off. Set the macro to 0 only if omitting the bit in
+   a plain `xTaskCreate()` should mean "unprivileged"; every SDK task above then loses privilege too.
+ * `portmacro.h`: redirects the four SMP task API names to their `MPU_` counterparts -- what
+   `mpu_wrappers.h` does for every other API and omits for these.
+ * `library.cmake`: compiles `mpu_wrappers_v2_asm.c` and, **instead of**
+   `FreeRTOS-Kernel/portable/Common/mpu_wrappers_v2.c`, the file `mpu_wrappers_v2_smp.c` (compiling
+   both is a duplicate-symbol link error). Defines `PICO_FRTOS_MPU=1` and passes the upstream
+   wrapper's path as `PORT_MPU_WRAPPERS_V2_SOURCE`.
+
+The linker script needs to export `__privileged_functions_start__/_end__`,
+`__syscalls_flash_start__/_end__`, `__unprivileged_flash_start__/_end__` and
+`__privileged_sram_start__/_end__`; `pico-framework/linker/mpu/` in pico-frtos provides them as
+pico-sdk linker-script overrides. See `pico-frtos/docs/mpu-port.md`.
+
+Everything below applies to both ports.
+
+It supports:
+
+ * Simple CMake INTERFACE libraries, to provide the FreeRTOS-Kernel and also the individual allocator types, without copying code into the user's project.
+ * Running the FreeRTOS-Kernel and tasks on either core 0 or core 1, or both.
+ * Use of SDK synchronization primitives (such as mutexes, semaphores, queues from pico_sync) between FreeRTOS tasks and code executing on a non FreeRTOS core, or in IRQ handlers.
+
+Note that whilst this SMP version can be run on just a single (either) core, it is probably
+more efficient to use the non SMP version in the main FreeRTOS-Kernel branch in that case.
+
+## Using this port
+
+You can copy [FreeRTOS_Kernel_import.cmake](FreeRTOS_Kernel_import.cmake) into your project, and
+add the following in your `CMakeLists.txt`:
+
+```cmake
+include(FreeRTOS_Kernel_import.cmake)
+```
+
+This will locate the FreeRTOS kernel if it is a direct sub-module of your project, or if you provide the
+`FREERTOS_KERNEL_PATH` variable in your environment or via `-DFREERTOS_KERNEL_PATH=/path/to/FreeRTOS-Kernel` on the CMake command line.
+
+**NOTE:** If you are using version 1.3.1 or older of the Raspberry Pi Pico SDK then this line must appear before the
+`pico_sdk_init()` and will cause FreeRTOS to be included/required in all RP2040 targets in your project. After this SDK
+version, you can include the FreeRTOS-Kernel support later in your CMake build (possibly in a subdirectory) and the
+FreeRTOS-Kernel support will only apply to those targets which explicitly include FreeRTOS support.
+
+As an alternative to the `import` statement above, you can just add this directory directly via thw following (with
+the same placement restrictions related to the Raspberry Pi Pico SDK version above):
+
+```cmake
+add_subdirectory(path/to/this/directory FreeRTOS-Kernel)
+```
+## FreeRTOS configuration for Armv8-M
+
+The following standard FreeRTOS ARM options are required for RP2350"
+
+For this MPU variant they must be specified as follows -- everything runs in the secure state, at
+two privilege levels:
+
+```c
+#define configENABLE_MPU                        1
+#define configUSE_MPU_WRAPPERS_V1               0
+#define configENABLE_TRUSTZONE                  0
+#define configRUN_FREERTOS_SECURE_ONLY          1
+/* Cortex-M33: 8 regions, 4 of them taken by prvSetupMPU(), 4 configurable per task. */
+#define configTOTAL_MPU_REGIONS                 8
+#define configSYSTEM_CALL_STACK_SIZE            128
+#define configPROTECTED_KERNEL_OBJECT_POOL_SIZE 64
+```
+
+(The sibling non-MPU port requires `configENABLE_MPU 0` instead.)
+
+You can set the following to enable save/restore of FPU state (you should set this is you are using floating point operations)
+
+```c
+#define configENABLE_FPU                        1
+```
+
+As of right now this is the only value of configMAX_SYSCALL_INTERRUPT_PRIORITY that has been tested
+
+```c
+#define configMAX_SYSCALL_INTERRUPT_PRIORITY    16
+```
+
+## Advanced Configuration
+
+Some additional `config` options are defined [here](include/rp2040_config.h) which control some low level implementation details.
+
+## Known Limitations
+
+- Tickless idle (`configUSE_TICKLESS_IDLE 1`) now compiles and drives the SysTick backend: the
+  generic ARMv8-M `vPortSetupTimerInterrupt()` referenced `configSYSTICK_CLOCK_HZ` /
+  `configCPU_CLOCK_HZ`, neither of which this port defines, so it previously failed to build. The
+  constants are now derived from `clock_get_hz(clk_sys)`, the same source the runtime SysTick LOAD
+  uses. Note that under SMP the kernel's own `prvGetExpectedIdleTime()` returns 0 (the idle tasks
+  live permanently in the idle-priority ready list), so the kernel never enters the low-power path
+  on its own — a consumer must supply an SMP-aware expected-idle-time and call
+  `portSUPPRESS_TICKS_AND_SLEEP()` from an idle hook itself. `vPortSuppressTicksAndSleep()` returns
+  immediately when called on a non-tick core, and is `__attribute__((weak))` so a consumer can
+  replace the SysTick backend with its own (e.g. a free-running hardware timer) without a further
+  port change. Note the ordering constraint any such replacement inherits: interrupts must stay
+  masked from the `wfi` until `vTaskStepTick()` has accounted the suppressed ticks. An ISR taken
+  before that point reads an `xTickCount` still frozen at the start of the sleep, which silently
+  corrupts every `...FromISR()` timestamp it takes — most visibly `xTimerResetFromISR()`, whose
+  command time the daemon compares against the timer period in `prvInsertTimerInActiveList()`: a
+  stale-by-one-period command is taken for one that expired while queued, and the callback runs
+  immediately instead of after the period. This port drops the brief unmask upstream has after the
+  `wfi` for exactly that reason
+- The `pico_sync` interop parks waiting tasks on a direct task notification, using one wait
+  list per spin lock. The index is `configPICO_SYNC_NOTIFY_INDEX` (see
+  [include/rp2040_config.h](include/rp2040_config.h)); it defaults to the last entry of the
+  notification array and must not be used for anything else on a task that can block in an
+  SDK synchronisation primitive — which in practice means any task, as `malloc` and stdio
+  can reach one. Size `configTASK_NOTIFICATION_ARRAY_ENTRIES` accordingly
+- There is no TrustZone version
+- `configUSE_MPU_WRAPPERS_V1 1` is untested here; the fork was written for the v2 wrappers
+- Only `configTOTAL_MPU_REGIONS 8` is exercised. The 16-region path in `portasm.c` is upstream code
+  and compiles, but the RP2350's Cortex-M33 is configured with 8 regions

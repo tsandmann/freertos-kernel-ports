@@ -72,7 +72,14 @@ Some additional `config` options are defined [here](include/rp2040_config.h) whi
   `portSUPPRESS_TICKS_AND_SLEEP()` from an idle hook itself. `vPortSuppressTicksAndSleep()` returns
   immediately when called on a non-tick core, and is `__attribute__((weak))` so a consumer can
   replace the SysTick backend with its own (e.g. a free-running hardware timer) without a further
-  port change
+  port change. Note the ordering constraint any such replacement inherits: interrupts must stay
+  masked from the `wfi` until `vTaskStepTick()` has accounted the suppressed ticks. An ISR taken
+  before that point reads an `xTickCount` still frozen at the start of the sleep, which silently
+  corrupts every `...FromISR()` timestamp it takes — most visibly `xTimerResetFromISR()`, whose
+  command time the daemon compares against the timer period in `prvInsertTimerInActiveList()`: a
+  stale-by-one-period command is taken for one that expired while queued, and the callback runs
+  immediately instead of after the period. This port drops the brief unmask upstream has after the
+  `wfi` for exactly that reason
 - The `pico_sync` interop parks waiting tasks on a direct task notification, using one wait
   list per spin lock. The index is `configPICO_SYNC_NOTIFY_INDEX` (see
   [include/rp2040_config.h](include/rp2040_config.h)); it defaults to the last entry of the

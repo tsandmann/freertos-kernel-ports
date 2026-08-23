@@ -134,6 +134,40 @@ Seven fixes on top of upstream, all in `GCC/RP2350_ARM_NTZ/non_secure/` (plus a 
    call `portSUPPRESS_TICKS_AND_SLEEP()` from an idle hook — the kernel never enters the low-power
    path on its own.
 
+## GCC/RP2350_ARM_NTZ_MPU — the MPU variant
+
+`GCC/RP2350_ARM_NTZ_MPU/` is a **fork** of `GCC/RP2350_ARM_NTZ/`, selected by the consumer's
+`-DPICO_FRTOS_MPU=ON`. The non-MPU port stays the default and is untouched by it; the price is that
+every future upstream merge has to be carried into both directories.
+
+The MPU code path itself was already present in the fork's ancestor -- it comes from upstream's
+`ARM_CM33_NTZ` port -- but unwired and single-core. What the variant changes, and why, is in
+`pico-frtos/docs/mpu-port.md` together with the linker-fragment layout, the two LTO traps
+(`-Wl,-u,` for the assembly-only syscall symbols, `.ltorg` for the MPU register loads) and the
+region budget. The port's own `README.md` carries the short list.
+
+Two files in it have no upstream counterpart at all: `non_secure/mpu_wrappers_v2_smp.c` and
+`non_secure/mpu_wrappers_smp.h`. FreeRTOS V11.3.0 added the SMP task API without extending the MPU
+wrapper layer -- `mpu_wrappers.h` and `mpu_wrappers_v2.c` do not contain a single occurrence of
+`configNUMBER_OF_CORES`, so `xTaskCreateAffinitySet()` and friends bypass the kernel object pool and
+every handle-returning wrapper then yields NULL for such a task. `mpu_wrappers_v2_smp.c` `#include`s
+the upstream `mpu_wrappers_v2.c` (whose pool helpers are `static`) and appends the missing wrappers;
+`library.cmake` compiles it **instead of** the upstream file. That keeps
+`third_party/FreeRTOS-Kernel` bit-identical to its V11.3.0 tag -- it is a submodule on upstream
+FreeRTOS and cannot carry local commits. The full analysis is in that file's header comment and in
+`pico-frtos/docs/mpu-port.md` (section "Die SMP-Lücke in den v2-Wrappern"); it also names the gap
+still open for Stufe B (`xTaskCreateRestricted*AffinitySet`).
+
+A second Stufe-A-only lever lives in the same file: `portFORCE_TASK_PRIVILEGE` (default 1) makes the
+task-creation wrappers OR `portPRIVILEGE_BIT` into `uxPriority`. Neither the pico-sdk nor its vendored
+lwIP is MPU-aware, and they create tasks without the bit -- which `MPU_xTaskCreate()` rejects outright
+and `MPU_xTaskCreateStatic()` silently turns into an unprivileged task. "MPU on, every task
+privileged" is therefore not reachable through the bit alone. `xTaskCreateRestricted[Static]()` is not
+affected -- it neither checks nor forces the bit and is the only entry point taking a MemoryRegion_t
+table, so unprivileged tasks go through it and the switch can stay on. Turn it off only if omitting
+the bit in a plain `xTaskCreate()` should mean "unprivileged", which costs every SDK task its
+privilege as well.
+
 ## GCC/RP2350_ARM_NTZ architecture
 
 An SMP FreeRTOS port for the RP2350's dual Cortex-M33F, derived from the kernel's ARMv8-M port plus
