@@ -358,7 +358,7 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * build that defines no table of its own simply has no application system calls.
  */
 #ifndef portNUM_APP_SYSTEM_CALLS
-    #define portNUM_APP_SYSTEM_CALLS       8
+    #define portNUM_APP_SYSTEM_CALLS       12
 #endif
 #define portFIRST_APP_SYSTEM_CALL          ( NUM_SYSTEM_CALLS )
 #define portLAST_APP_SYSTEM_CALL           ( portFIRST_APP_SYSTEM_CALL + portNUM_APP_SYSTEM_CALLS - 1 )
