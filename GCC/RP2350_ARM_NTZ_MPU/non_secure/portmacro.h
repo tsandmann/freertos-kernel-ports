@@ -289,6 +289,43 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
 
 /*-----------------------------------------------------------*/
 
+/* Per-task cleanup hook, MPU port only.
+ *
+ * prvDeleteTCB() (tasks.c) calls portCLEAN_UP_TCB() as its very first action -- upstream's own
+ * comment there says it is "used by ports/demos that want to allocate and clean RAM statically".
+ * That is the one point at which a task is provably gone: for a task that deleted itself it runs in
+ * the idle task, long after the task stopped executing. Immediately afterwards the kernel frees the
+ * TCB and, for tskSTATICALLY_ALLOCATED_STACK_ONLY, leaves the stack alone.
+ *
+ * Which is exactly the gap this port needs closed. xTaskCreateRestricted() -- the only entry point
+ * that takes a MemoryRegion_t table, so the only way to an unprivileged task -- does not allocate
+ * the stack and never frees it. Without this hook the caller would have to hand over storage that
+ * outlives the task, i.e. leak one stack per thread. With it, pico-gthr allocates the stack like
+ * any other thread's and releases it here.
+ *
+ * The macro reads pvThreadLocalStoragePointers straight out of the TCB. It expands inside tasks.c,
+ * where TCB_t is complete, and the FreeRTOS TLS array is the one per-task store that survives the
+ * task's execution -- a C++ thread_local cannot serve here, because it would resolve against the
+ * idle task that is running the hook. Upstream's TriCore port reaches into the TCB the same way.
+ *
+ * Deliberately NOT defined in the non-MPU port: nothing there creates a restricted task, so the
+ * hook would only cost a call per task deletion. See RP2350_ARM_NTZ_MPU/README.md. */
+#if ( ( configENABLE_MPU == 1 ) && defined( configNUM_THREAD_LOCAL_STORAGE_POINTERS ) && ( configNUM_THREAD_LOCAL_STORAGE_POINTERS > 0 ) )
+
+    /* No PRIVILEGED_FUNCTION here: portmacro.h is parsed from portable.h, before mpu_wrappers.h has
+     * defined that macro. The definition in port.c carries the placement. */
+    void vPortCleanUpTCB( void * const * pvTlsPointers );
+
+    #define portCLEAN_UP_TCB( pxTCB )    vPortCleanUpTCB( ( pxTCB )->pvThreadLocalStoragePointers )
+
+    /* Separate marker for consumers, because #ifdef portCLEAN_UP_TCB tells them nothing: FreeRTOS.h
+     * defines it as a ( void ) no-op when no port did, so it is set in *every* build. */
+    #define portCLEAN_UP_TCB_HOOK        1
+
+#endif
+
+/*-----------------------------------------------------------*/
+
 /* MPU wrappers for the SMP task API.
  *
  * mpu_wrappers.h redirects every public kernel API name to its MPU_<API> counterpart, but it was

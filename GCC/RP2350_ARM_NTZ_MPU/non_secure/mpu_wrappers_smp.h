@@ -58,12 +58,30 @@
  */
     void MPU_vPortRegisterKernelTasks( void ) PRIVILEGED_FUNCTION;
 
+/**
+ * @brief Maps a task handle from application code onto the internal TCB pointer.
+ *
+ * Under wrappers v2 a task handle that crossed an MPU_<API>() boundary is an *index* into
+ * xKernelObjectPool, not a TCB pointer. Every wrapped API converts it back on the way in, so this is
+ * invisible -- until privileged code calls an API that has no wrapper. xTaskGetMPUSettings() is one:
+ * handed a pool index it silently dereferences a small integer and returns nonsense rather than
+ * failing. Anything reaching past the wrapper layer has to resolve the handle first.
+ *
+ * Accepts both spellings (pool index and raw TCB pointer -- upstream leaks the latter in places) and
+ * returns NULL for anything that is neither. Rationale and the safety argument for that tolerance:
+ * prvPortResolveTaskHandle() in mpu_wrappers_v2_smp.c.
+ */
+    TaskHandle_t MPU_xPortResolveTaskHandle( TaskHandle_t xTask ) PRIVILEGED_FUNCTION;
+
 #else /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 
 /* No kernel object pool without wrappers v2, so there is nothing to register: task handles are
  * plain TCB pointers and every task is reachable by name. Defined as a no-op macro so callers can
  * stay free of #ifdefs. */
     #define MPU_vPortRegisterKernelTasks()    do {} while( 0 )
+
+/* Task handles are plain TCB pointers without wrappers v2, so resolving one is the identity. */
+    #define MPU_xPortResolveTaskHandle( xTask )    ( xTask )
 
 #endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 

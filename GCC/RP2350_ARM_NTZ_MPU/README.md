@@ -23,6 +23,48 @@ What differs from the sibling port:
    `privileged_functions` section.
  * `portmacro.h`: `portSIO_BASE` -- the base address `portasm.c` reads the CPUID from. Defaults to
    the secure `SIO_BASE`; a Non-secure build would point it at `SIO_NONSEC_BASE`.
+ * `portmacro.h` / `port.c`: `portCLEAN_UP_TCB()` -- **not** defined in the non-MPU port. It routes
+   `prvDeleteTCB()`'s first action to `vPortCleanUpTCB( pxTCB->pvThreadLocalStoragePointers )`, the
+   one moment at which a task is provably gone (for a self-deleted task it runs in the idle task).
+   `xTaskCreateRestricted()` -- the only entry point taking a `MemoryRegion_t` table, hence the only
+   way to an unprivileged task -- does not allocate the stack and the kernel never frees it, so
+   without this hook every such thread would have to be handed storage that outlives it. pico-gthr
+   overrides the weak default in `port.c` and releases the stack it allocated. `port.c` also carries
+   the marker `portCLEAN_UP_TCB_HOOK`, because `#ifdef portCLEAN_UP_TCB` discriminates nothing:
+   `FreeRTOS.h` defines that macro as a no-op in every build where no port did. Full rationale in
+   `pico-frtos/docs/mpu-port.md`.
+ * `port.c`: `vPortStoreTaskMPUSettings()` skips a task's own stack region when one of the task's
+   configurable regions already covers the stack with read/write access
+   (`prvStackIsCoveredByTaskRegion()`). Upstream knows only one such case -- a stack inside the
+   privileged SRAM region -- and skips it for exactly the same reason: overlapping MPU regions are
+   UNPREDICTABLE on Armv8-M. The general case is not exotic here but the norm. FreeRTOS allocates
+   task stacks with `pvPortMallocStack()`, which without `configSTACK_ALLOCATION_FROM_SEPARATE_HEAP`
+   is `pvPortMalloc()`, i.e. the shared C heap -- and that heap is precisely the region an
+   unprivileged task has to be given, because the application's working state lives there. Note what
+   it costs: while a stack sits inside a shared region it is writable by every task holding that
+   region, so stacks are not isolated from one another. The framework's
+   `PICO_FRTOS_MPU_STACK_ARENA` moves task stacks out of the heap, at which point each one gets its
+   region back. Full rationale in `pico-frtos/docs/mpu-port.md`.
+ * `mpu_wrappers_v2_smp.c` / `mpu_wrappers_smp.h`: `MPU_xPortResolveTaskHandle()` -- the handle
+   resolver the file already used internally, now exported. Under wrappers v2 a task handle that
+   crossed an `MPU_<API>()` boundary is an index into `xKernelObjectPool`, and privileged code that
+   reaches past the wrapper layer has to convert it back. `xTaskGetMPUSettings()` is the case that
+   asked for it: handed a pool index it dereferences a small integer and returns nonsense rather
+   than failing.
+ * `portmacrocommon.h` / `port.c` / `portasm.c`: an **application system call window**. The kernel's
+   own system calls occupy SVC numbers 0 to `NUM_SYSTEM_CALLS - 1` and this port's occupy 100
+   upwards, leaving a free window in between; `portFIRST_APP_SYSTEM_CALL` and
+   `portNUM_APP_SYSTEM_CALLS` lend it to the application. `SVC_Handler` compares against
+   `portLAST_APP_SYSTEM_CALL + 1` instead of `NUM_SYSTEM_CALLS`, and `vSystemCallEnter()` picks
+   `uxAppSystemCallImplementations[]` instead of `uxSystemCallImplementations[]` for a number in that
+   window. Everything else -- the entry point check against `__syscalls_flash_*`, the system call
+   stack, the privilege raise, the exit through `vRequestSystemCallExit` -- is upstream's, unchanged.
+   The port supplies only the mechanism; the table has a weak all-zeros default here, and a zero
+   entry is rejected by the check upstream already applies to a disabled kernel API. What forced it:
+   picolibc's heap bookkeeping sits in `privileged_data`, so an unprivileged task cannot call
+   `malloc()`/`free()` without a privilege boundary, and libstdc++ calls `free()` at the exit of
+   every `std::thread`. The application side lives in `pico-frtos/pico-utils/pico/mpu_syscalls.c`;
+   full rationale in `pico-frtos/docs/mpu-syscalls.md`.
  * `mpu_wrappers_v2_smp.c` / `mpu_wrappers_smp.h` (**new files, no upstream counterpart**): the MPU
    wrappers for the SMP task API. FreeRTOS V11.3.0 added `xTaskCreateAffinitySet()`,
    `vTaskCoreAffinitySet()` and `vTaskCoreAffinityGet()` without extending the MPU wrapper layer --

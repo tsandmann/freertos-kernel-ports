@@ -341,6 +341,30 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
 /*-----------------------------------------------------------*/
 
 /**
+ * @brief Application-defined system calls.
+ *
+ * DIVERGENCE from upstream. The kernel's own system calls occupy SVC numbers 0 to
+ * NUM_SYSTEM_CALLS - 1 (70 at the time of writing, see mpu_syscall_numbers.h) and the port's own
+ * occupy 100 upwards, which leaves a free window in between. This port lends that window to the
+ * application so that it can put a privilege boundary in front of code the kernel knows nothing
+ * about -- the heap allocator being the case that forced it: picolibc's malloc bookkeeping lives in
+ * privileged_data, so an unprivileged task cannot call malloc()/free() without such a boundary.
+ * Rationale and the full design in pico-frtos/docs/mpu-syscalls.md.
+ *
+ * The port supplies only the mechanism: it dispatches numbers portFIRST_APP_SYSTEM_CALL and up
+ * through uxAppSystemCallImplementations[] (see port.c), exactly as it dispatches the kernel's own
+ * through uxSystemCallImplementations[]. What each index means is the application's business; the
+ * weak default table in port.c is all zeros, and vSystemCallEnter() rejects a zero entry, so a
+ * build that defines no table of its own simply has no application system calls.
+ */
+#ifndef portNUM_APP_SYSTEM_CALLS
+    #define portNUM_APP_SYSTEM_CALLS       8
+#endif
+#define portFIRST_APP_SYSTEM_CALL          ( NUM_SYSTEM_CALLS )
+#define portLAST_APP_SYSTEM_CALL           ( portFIRST_APP_SYSTEM_CALL + portNUM_APP_SYSTEM_CALLS - 1 )
+/*-----------------------------------------------------------*/
+
+/**
  * @brief Scheduler utilities.
  */
 #if ( configENABLE_MPU == 1 )

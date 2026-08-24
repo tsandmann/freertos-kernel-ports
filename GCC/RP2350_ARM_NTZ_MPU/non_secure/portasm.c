@@ -587,7 +587,10 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "    b vSystemCallExit          \n"
             "                               \n"
             : /* No outputs. */
-            : "i" ( NUM_SYSTEM_CALLS ), "i" ( portSVC_SYSTEM_CALL_EXIT )
+            /* DIVERGENCE from upstream: the bound is portLAST_APP_SYSTEM_CALL + 1, not
+             * NUM_SYSTEM_CALLS, so that the application system call window right above the kernel's
+             * own numbers reaches vSystemCallEnter() too. See portmacrocommon.h. */
+            : "i" ( portLAST_APP_SYSTEM_CALL + 1 ), "i" ( portSVC_SYSTEM_CALL_EXIT )
             : "r0", "r1", "r2", "memory"
         );
     }

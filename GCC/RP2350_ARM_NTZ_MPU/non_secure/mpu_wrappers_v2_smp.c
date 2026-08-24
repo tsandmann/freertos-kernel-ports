@@ -217,6 +217,16 @@
 
 /*-----------------------------------------------------------*/
 
+/* See mpu_wrappers_smp.h. A thin export of the helper above, for privileged framework code that has
+ * to reach an unwrapped kernel API -- xTaskGetMPUSettings() being the case that asked for it -- with
+ * a handle it received from a wrapper, i.e. a pool index. */
+    TaskHandle_t MPU_xPortResolveTaskHandle( TaskHandle_t xTask ) /* PRIVILEGED_FUNCTION */
+    {
+        return prvPortResolveTaskHandle( xTask );
+    }
+
+/*-----------------------------------------------------------*/
+
     static void prvPortRegisterKernelTask( TaskHandle_t xInternalTaskHandle ) PRIVILEGED_FUNCTION;
 
     static void prvPortRegisterKernelTask( TaskHandle_t xInternalTaskHandle ) /* PRIVILEGED_FUNCTION */

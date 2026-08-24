@@ -1324,14 +1324,29 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
 
+/* DIVERGENCE from upstream: the weak default for the application system call table (see
+ * portFIRST_APP_SYSTEM_CALL in portmacrocommon.h). An application that wants application-defined
+ * system calls provides a strong definition of the same name; one that does not gets this one, and
+ * every entry being zero makes vSystemCallEnter() reject the call -- the same check it already
+ * applies to a kernel system call disabled by FreeRTOSConfig.h.
+ *
+ * const, hence in flash: the table is a list of jump targets reachable from an unprivileged SVC, so
+ * it must not be writable by the tasks that can trigger it. */
+    const UBaseType_t uxAppSystemCallImplementations[ portNUM_APP_SYSTEM_CALLS ] __attribute__( ( weak ) ) =
+    {
+        0
+    };
+
     void vSystemCallEnter( uint32_t * pulTaskStack,
                            uint32_t ulLR,
                            uint8_t ucSystemCallNumber ) /* PRIVILEGED_FUNCTION */
     {
         extern UBaseType_t uxSystemCallImplementations[ NUM_SYSTEM_CALLS ];
+        extern const UBaseType_t uxAppSystemCallImplementations[ portNUM_APP_SYSTEM_CALLS ];
         xMPU_SETTINGS * pxMpuSettings;
         uint32_t * pulSystemCallStack;
         uint32_t ulHardwareSavedExceptionFrameSize, ulSystemCallLocation, i;
+        UBaseType_t uxSystemCallImplementation;
 
         #if defined( __ARMCC_VERSION )
             /* Declaration when these variable are defined in code instead of being
@@ -1346,6 +1361,18 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
         ulSystemCallLocation = pulTaskStack[ portOFFSET_TO_PC ];
         pxMpuSettings = xTaskGetMPUSettings( portGET_CURRENT_TCB() );
+
+        /* DIVERGENCE from upstream: pick the table the number belongs to. The assembly SVC handler
+         * has already checked that the number is below portLAST_APP_SYSTEM_CALL, so the only
+         * distinction left is which of the two tables holds the implementation. */
+        if( ucSystemCallNumber >= ( uint8_t ) portFIRST_APP_SYSTEM_CALL )
+        {
+            uxSystemCallImplementation = uxAppSystemCallImplementations[ ucSystemCallNumber - portFIRST_APP_SYSTEM_CALL ];
+        }
+        else
+        {
+            uxSystemCallImplementation = uxSystemCallImplementations[ ucSystemCallNumber ];
+        }
 
         /* Checks:
          * 1. SVC is raised from the system call section (i.e. application is
@@ -1362,7 +1389,7 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
         if( ( ulSystemCallLocation >= ( uint32_t ) __syscalls_flash_start__ ) &&
             ( ulSystemCallLocation <= ( uint32_t ) __syscalls_flash_end__ ) &&
             ( pxMpuSettings->xSystemCallStackInfo.pulTaskStack == NULL ) &&
-            ( uxSystemCallImplementations[ ucSystemCallNumber ] != ( UBaseType_t ) 0 ) )
+            ( uxSystemCallImplementation != ( UBaseType_t ) 0 ) )
         {
             pulSystemCallStack = pxMpuSettings->xSystemCallStackInfo.pulSystemCallStack;
 
@@ -1425,7 +1452,7 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
             #endif
 
             /* Start executing the system call upon returning from this handler. */
-            pulSystemCallStack[ portOFFSET_TO_PC ] = uxSystemCallImplementations[ ucSystemCallNumber ];
+            pulSystemCallStack[ portOFFSET_TO_PC ] = uxSystemCallImplementation;
             /* Raise a request to exit from the system call upon finishing the
              * system call. */
             pulSystemCallStack[ portOFFSET_TO_LR ] = ( uint32_t ) vRequestSystemCallExit;
@@ -2217,6 +2244,20 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 #endif /* if ( configNUMBER_OF_CORES > 1 ) */
 /*-----------------------------------------------------------*/
 
+#ifdef portCLEAN_UP_TCB_HOOK
+
+/* Weak default for the per-task cleanup hook declared in portmacro.h, so a consumer that does not
+ * create restricted tasks links without providing one. pico-gthr overrides it to release the stack
+ * it allocated for such a task; see pico-frtos/docs/mpu-port.md. An override need not sit in
+ * privileged flash -- privileged code may execute the unprivileged text region. */
+__attribute__( ( weak ) ) void vPortCleanUpTCB( void * const * pvTlsPointers ) /* PRIVILEGED_FUNCTION */
+{
+    ( void ) pvTlsPointers;
+}
+/*-----------------------------------------------------------*/
+
+#endif /* portCLEAN_UP_TCB_HOOK */
+
 void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
 {
     /* Not implemented in ports where there is nothing to return to.
@@ -2226,6 +2267,68 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
 /*-----------------------------------------------------------*/
 
 #if ( configENABLE_MPU == 1 )
+
+/* DIVERGENCE FROM UPSTREAM (see README.md): reports whether the task's own configurable regions
+ * already cover [ ulStackStart, ulStackEnd ] with read/write access.
+ *
+ * Upstream only knows one such case -- a stack inside the privileged SRAM region -- and skips the
+ * separate stack region for it, because ARMv8-M leaves overlapping MPU regions UNPREDICTABLE. The
+ * same collision happens whenever a task's stack lies inside a region the task itself was given,
+ * and that is the normal case here: FreeRTOS allocates task stacks with pvPortMallocStack(), which
+ * without configSTACK_ALLOCATION_FROM_SEPARATE_HEAP is pvPortMalloc() -- the shared libc heap, i.e.
+ * exactly the region an unprivileged task needs read/write access to for its std::vector state.
+ *
+ * The write permission matters: a stack covered only by a read-only region is not covered at all,
+ * and dropping its own region would fault on the first push. Device memory is excluded for the same
+ * reason of intent -- a stack there is a configuration error, not something to silently accept.
+ *
+ * Note the consequence, which is the point of the configSTACK_ALLOCATION_FROM_SEPARATE_HEAP option
+ * in the framework: while the stack lives inside a shared region, it is writable by every task that
+ * holds that region, so stacks are not isolated from one another. Only a stack outside every shared
+ * region gets a region of its own and with it real isolation.
+ *
+ * The masks mirror what the region loop below does to the same values, so the test sees the region
+ * as the MPU will: RBAR rounds the base down, RLAR rounds the limit down. */
+    static BaseType_t prvStackIsCoveredByTaskRegion( const struct xMEMORY_REGION * const xRegions,
+                                                     uint32_t ulStackStart,
+                                                     uint32_t ulStackEnd ) PRIVILEGED_FUNCTION;
+
+    static BaseType_t prvStackIsCoveredByTaskRegion( const struct xMEMORY_REGION * const xRegions,
+                                                     uint32_t ulStackStart,
+                                                     uint32_t ulStackEnd )
+    {
+        BaseType_t xCovered = pdFALSE;
+        uint32_t ulRegionBase, ulRegionLimit;
+        int32_t lIndex;
+
+        if( xRegions != NULL )
+        {
+            for( lIndex = 0; lIndex < ( int32_t ) portNUM_CONFIGURABLE_REGIONS; lIndex++ )
+            {
+                if( xRegions[ lIndex ].ulLengthInBytes == 0UL )
+                {
+                    continue;
+                }
+
+                if( ( xRegions[ lIndex ].ulParameters & ( tskMPU_REGION_READ_ONLY | tskMPU_REGION_DEVICE_MEMORY ) ) != 0UL )
+                {
+                    continue;
+                }
+
+                ulRegionBase = ( ( uint32_t ) xRegions[ lIndex ].pvBaseAddress ) & portMPU_RBAR_ADDRESS_MASK;
+                ulRegionLimit = ( ( uint32_t ) xRegions[ lIndex ].pvBaseAddress + xRegions[ lIndex ].ulLengthInBytes - 1 ) & portMPU_RLAR_ADDRESS_MASK;
+
+                if( ( ulStackStart >= ulRegionBase ) && ( ulStackEnd <= ulRegionLimit ) )
+                {
+                    xCovered = pdTRUE;
+                    break;
+                }
+            }
+        }
+
+        return xCovered;
+    }
+/*-----------------------------------------------------------*/
 
     void vPortStoreTaskMPUSettings( xMPU_SETTINGS * xMPUSettings,
                                     const struct xMEMORY_REGION * const xRegions,
@@ -2263,9 +2366,14 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
             /* If the stack is within the privileged SRAM, do not protect it
              * using a separate MPU region. This is needed because privileged
              * SRAM is already protected using an MPU region and ARMv8-M does
-             * not allow overlapping MPU regions. */
-            if( ( ulRegionStartAddress >= ( uint32_t ) __privileged_sram_start__ ) &&
-                ( ulRegionEndAddress <= ( uint32_t ) __privileged_sram_end__ ) )
+             * not allow overlapping MPU regions.
+             *
+             * DIVERGENCE FROM UPSTREAM (see README.md): the same applies when one of the task's own
+             * configurable regions already covers the stack -- see prvStackIsCoveredByTaskRegion()
+             * above for why that is the normal case rather than an exotic one. */
+            if( ( ( ulRegionStartAddress >= ( uint32_t ) __privileged_sram_start__ ) &&
+                  ( ulRegionEndAddress <= ( uint32_t ) __privileged_sram_end__ ) ) ||
+                ( prvStackIsCoveredByTaskRegion( xRegions, ulRegionStartAddress, ulRegionEndAddress ) != pdFALSE ) )
             {
                 xMPUSettings->xRegionsSettings[ 0 ].ulRBAR = 0;
                 xMPUSettings->xRegionsSettings[ 0 ].ulRLAR = 0;
