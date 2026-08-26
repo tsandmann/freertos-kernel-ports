@@ -991,8 +991,6 @@ static void prvTaskExitError( void )
             extern uint32_t * __privileged_functions_start__;
             extern uint32_t * __privileged_functions_end__;
             extern uint32_t * __syscalls_flash_start__;
-            extern uint32_t * __syscalls_flash_end__;
-            extern uint32_t * __unprivileged_flash_start__;
             extern uint32_t * __unprivileged_flash_end__;
             extern uint32_t * __privileged_sram_start__;
             extern uint32_t * __privileged_sram_end__;
@@ -1001,12 +999,15 @@ static void prvTaskExitError( void )
             extern uint32_t __privileged_functions_start__[];
             extern uint32_t __privileged_functions_end__[];
             extern uint32_t __syscalls_flash_start__[];
-            extern uint32_t __syscalls_flash_end__[];
-            extern uint32_t __unprivileged_flash_start__[];
             extern uint32_t __unprivileged_flash_end__[];
             extern uint32_t __privileged_sram_start__[];
             extern uint32_t __privileged_sram_end__[];
         #endif /* defined( __ARMCC_VERSION ) */
+
+        /* DIVERGENCE: __syscalls_flash_end__ and __unprivileged_flash_start__ are not declared here
+         * any more. The merged region below runs from the first of the two sections to the last
+         * byte of the second, so the boundary between them is never read -- the linker fragment
+         * asserts that there is no gap at it (section_flash_end.incl). */
 
         /* The only permitted number of regions are 8 or 16. */
         configASSERT( ( configTOTAL_MPU_REGIONS == 8 ) || ( configTOTAL_MPU_REGIONS == 16 ) );
@@ -1032,24 +1033,36 @@ static void prvTaskExitError( void )
                                ( portMPU_RLAR_ATTR_INDEX0 ) |
                                ( portMPU_RLAR_REGION_ENABLE );
 
-            /* Setup unprivileged flash as Read Only by both privileged and
-             * unprivileged tasks. All tasks can read it but no-one can modify. */
+            /* Setup the syscalls flash and the unprivileged flash as Read Only by both privileged
+             * and unprivileged tasks. All tasks can read them but no-one can modify.
+             *
+             * DIVERGENCE: one region for both, where upstream uses two. Their settings are
+             * byte-identical, and the linker fragment places the sections adjacently and asserts it
+             * -- see portmacrocommon.h for the full reasoning and for what the freed region does
+             * instead. The region therefore starts at the syscalls section, which the fragment puts
+             * first, and ends at the end of the unprivileged flash. */
             portMPU_RNR_REG = portUNPRIVILEGED_FLASH_REGION;
-            portMPU_RBAR_REG = ( ( ( uint32_t ) __unprivileged_flash_start__ ) & portMPU_RBAR_ADDRESS_MASK ) |
+            portMPU_RBAR_REG = ( ( ( uint32_t ) __syscalls_flash_start__ ) & portMPU_RBAR_ADDRESS_MASK ) |
                                ( portMPU_REGION_NON_SHAREABLE ) |
                                ( portMPU_REGION_READ_ONLY );
             portMPU_RLAR_REG = ( ( ( uint32_t ) __unprivileged_flash_end__ ) & portMPU_RLAR_ADDRESS_MASK ) |
                                ( portMPU_RLAR_ATTR_INDEX0 ) |
                                ( portMPU_RLAR_REGION_ENABLE );
 
-            /* Setup unprivileged syscalls flash as Read Only by both privileged
-             * and unprivileged tasks. All tasks can read it but no-one can modify. */
-            portMPU_RNR_REG = portUNPRIVILEGED_SYSCALLS_REGION;
-            portMPU_RBAR_REG = ( ( ( uint32_t ) __syscalls_flash_start__ ) & portMPU_RBAR_ADDRESS_MASK ) |
+            /* Setup the Non-secure SIO mirror as Read Only by both privileged and unprivileged
+             * tasks, so that unprivileged code can read CPUID -- without it no thread_local is
+             * reachable from an unprivileged task, because __aeabi_read_tp() needs the core number.
+             * Device memory (attribute 1), execute never, and 32 bytes: the smallest region
+             * ARMv8-M allows, covering CPUID and the GPIO input/output views of a bank this
+             * firmware never uses. Read only applies to privileged accesses as well, which is
+             * exactly why it is the mirror at 0xd0020000 and not the secure SIO. */
+            portMPU_RNR_REG = portUNPRIVILEGED_SIO_NONSEC_REGION;
+            portMPU_RBAR_REG = ( ( ( uint32_t ) SIO_NONSEC_BASE ) & portMPU_RBAR_ADDRESS_MASK ) |
                                ( portMPU_REGION_NON_SHAREABLE ) |
-                               ( portMPU_REGION_READ_ONLY );
-            portMPU_RLAR_REG = ( ( ( uint32_t ) __syscalls_flash_end__ ) & portMPU_RLAR_ADDRESS_MASK ) |
-                               ( portMPU_RLAR_ATTR_INDEX0 ) |
+                               ( portMPU_REGION_READ_ONLY ) |
+                               ( portMPU_REGION_EXECUTE_NEVER );
+            portMPU_RLAR_REG = ( ( ( uint32_t ) ( SIO_NONSEC_BASE + 0x1fUL ) ) & portMPU_RLAR_ADDRESS_MASK ) |
+                               ( portMPU_RLAR_ATTR_INDEX1 ) |
                                ( portMPU_RLAR_REGION_ENABLE );
 
             /* Setup RAM containing kernel data for privileged access only. */

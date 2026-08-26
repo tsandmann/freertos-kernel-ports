@@ -143,10 +143,29 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
     #define configTOTAL_MPU_REGIONS    ( 8UL )
 #endif
 
-/* MPU regions. */
+/* MPU regions.
+ *
+ * DIVERGENCE from upstream, twice over, and both changes buy back one region:
+ *
+ * 1. Upstream describes the syscalls flash and the unprivileged flash with two regions although
+ *    their settings are byte-identical (read only for both privilege levels, normal memory,
+ *    executable). It has to: a port's linker script need not place the two sections next to each
+ *    other. Ours does -- pico-framework/linker/mpu/ lays them out adjacently and asserts it -- so
+ *    one region covers both. Nothing else depended on the split: what actually guards the system
+ *    call path is the symbol comparison in vSystemCallEnter(), which tests the SVC's PC against
+ *    __syscalls_flash_start__/__syscalls_flash_end__ and never looks at an MPU region.
+ *
+ * 2. The region freed that way holds SIO_NONSEC_BASE read-only, so that unprivileged code can read
+ *    CPUID and therefore reach a thread_local at all -- __aeabi_read_tp() needs the core number.
+ *    It cannot be the secure SIO: an ARMv8-M region's permissions apply to privileged accesses too,
+ *    and the 32-byte granule would take GPIO_OUT with it. The non-secure mirror is a bank this
+ *    firmware never touches, and the datasheet (§ 3.1.1) allows secure accesses to it explicitly.
+ *    Fixed rather than per-task because every unprivileged task that touches any thread_local needs
+ *    it, and spending a configurable region on it would take every task's one free slot.
+ */
 #define portPRIVILEGED_FLASH_REGION                   ( 0UL )
-#define portUNPRIVILEGED_FLASH_REGION                 ( 1UL )
-#define portUNPRIVILEGED_SYSCALLS_REGION              ( 2UL )
+#define portUNPRIVILEGED_FLASH_REGION                 ( 1UL ) /* syscalls flash included, see above */
+#define portUNPRIVILEGED_SIO_NONSEC_REGION            ( 2UL )
 #define portPRIVILEGED_RAM_REGION                     ( 3UL )
 #define portSTACK_REGION                              ( 4UL )
 #define portFIRST_CONFIGURABLE_REGION                 ( 5UL )
