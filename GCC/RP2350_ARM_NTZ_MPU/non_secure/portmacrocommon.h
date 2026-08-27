@@ -155,13 +155,16 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  *    call path is the symbol comparison in vSystemCallEnter(), which tests the SVC's PC against
  *    __syscalls_flash_start__/__syscalls_flash_end__ and never looks at an MPU region.
  *
- * 2. The region freed that way holds SIO_NONSEC_BASE read-only, so that unprivileged code can read
- *    CPUID and therefore reach a thread_local at all -- __aeabi_read_tp() needs the core number.
- *    It cannot be the secure SIO: an ARMv8-M region's permissions apply to privileged accesses too,
- *    and the 32-byte granule would take GPIO_OUT with it. The non-secure mirror is a bank this
- *    firmware never touches, and the datasheet (§ 3.1.1) allows secure accesses to it explicitly.
- *    Fixed rather than per-task because every unprivileged task that touches any thread_local needs
- *    it, and spending a configurable region on it would take every task's one free slot.
+ * 2. The region freed that way holds SIO_NONSEC_BASE, so that unprivileged code can read CPUID and
+ *    therefore reach a thread_local at all -- __aeabi_read_tp() needs the core number. It cannot be
+ *    the secure SIO: an ARMv8-M region's permissions apply to privileged accesses too, and the
+ *    32-byte granule would take GPIO_OUT with it. The non-secure mirror is a bank this firmware
+ *    never touches, and the datasheet (§ 3.1.1) allows secure accesses to it explicitly. Fixed
+ *    rather than per-task because every unprivileged task that touches any thread_local needs it,
+ *    and spending a configurable region on it would take every task's one free slot. 64 bytes and
+ *    read/write rather than the 32 read-only bytes CPUID alone would need: ACCESSCTRL.GPIO_NSMASK
+ *    gates this bank per pin and resets to "all Secure-only", so the region grants nothing by
+ *    itself -- see the long comment at prvSetupMPU() in port.c.
  */
 #define portPRIVILEGED_FLASH_REGION                   ( 0UL )
 #define portUNPRIVILEGED_FLASH_REGION                 ( 1UL ) /* syscalls flash included, see above */

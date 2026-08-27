@@ -1049,19 +1049,40 @@ static void prvTaskExitError( void )
                                ( portMPU_RLAR_ATTR_INDEX0 ) |
                                ( portMPU_RLAR_REGION_ENABLE );
 
-            /* Setup the Non-secure SIO mirror as Read Only by both privileged and unprivileged
-             * tasks, so that unprivileged code can read CPUID -- without it no thread_local is
-             * reachable from an unprivileged task, because __aeabi_read_tp() needs the core number.
-             * Device memory (attribute 1), execute never, and 32 bytes: the smallest region
-             * ARMv8-M allows, covering CPUID and the GPIO input/output views of a bank this
-             * firmware never uses. Read only applies to privileged accesses as well, which is
-             * exactly why it is the mirror at 0xd0020000 and not the secure SIO. */
+            /* Setup the Non-secure SIO mirror, readable and writable by both privilege levels.
+             *
+             * The requirement that created this region is CPUID at offset 0: without it no
+             * thread_local is reachable from an unprivileged task, because __aeabi_read_tp() needs
+             * the core number. It has to be the mirror at 0xd0020000 and not the secure SIO,
+             * because an ARMv8-M region's rights bind privileged accesses too and the 32-byte
+             * granule would drag the real GPIO_OUT along with CPUID.
+             *
+             * 64 bytes and read/write is a deliberate widening beyond that requirement, and the
+             * argument for it is that the mirror has a second gate behind it. Writes through this
+             * bank are Non-secure accesses, and ACCESSCTRL.GPIO_NSMASK0/1 -- which resets to 0,
+             * i.e. every GPIO Secure-only -- decides per pin whether they take effect at all.
+             * Measured on hardware (test run mpu_syscall, subtest 9): GPIO_IN reads 0x029f000e
+             * through the secure bank and 0x00000000 through the mirror, so the filter goes by
+             * *bank*, not by the security of the access. The region therefore grants nothing on its
+             * own; what it grants is the ability for privileged setup code to open individual pins
+             * to unprivileged tasks, at a per-pin granularity no MPU region could express. The
+             * usual price of opening a bank to Non-secure code is zero here: there is no Non-secure
+             * firmware (configRUN_FREERTOS_SECURE_ONLY, SAU unconfigured).
+             *
+             * 0x00..0x3f is where the window stops, and that is a choice too: it covers CPUID,
+             * GPIO_IN/HI_IN, and OUT/OUT_SET/OUT_CLR/OUT_XOR/OE/OE_SET with their HI twins -- read a
+             * pin, drive a pin, make a pin an output. OE_CLR and OE_XOR at 0x40..0x4f are left out
+             * because reaching them means a 96-byte region, and that would take the inter-core FIFO
+             * and SPINLOCK_ST at 0x50..0x5f with it. Turning an output back into an input is setup
+             * work, not the low-latency path this exists for.
+             *
+             * Device memory (attribute 1) and execute never. */
             portMPU_RNR_REG = portUNPRIVILEGED_SIO_NONSEC_REGION;
             portMPU_RBAR_REG = ( ( ( uint32_t ) SIO_NONSEC_BASE ) & portMPU_RBAR_ADDRESS_MASK ) |
                                ( portMPU_REGION_NON_SHAREABLE ) |
-                               ( portMPU_REGION_READ_ONLY ) |
+                               ( portMPU_REGION_READ_WRITE ) |
                                ( portMPU_REGION_EXECUTE_NEVER );
-            portMPU_RLAR_REG = ( ( ( uint32_t ) ( SIO_NONSEC_BASE + 0x1fUL ) ) & portMPU_RLAR_ADDRESS_MASK ) |
+            portMPU_RLAR_REG = ( ( ( uint32_t ) ( SIO_NONSEC_BASE + 0x3fUL ) ) & portMPU_RLAR_ADDRESS_MASK ) |
                                ( portMPU_RLAR_ATTR_INDEX1 ) |
                                ( portMPU_RLAR_REGION_ENABLE );
 
