@@ -337,6 +337,19 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
         #endif
     } xMPU_SETTINGS;
 
+/**
+ * @brief Read back the calling task's configurable MPU regions in MemoryRegion_t form.
+ *
+ * DIVERGENCE from upstream: the inverse of vPortStoreTaskMPUSettings(), which keeps no copy of the
+ * table it was given. @p pxRegions must have room for portNUM_CONFIGURABLE_REGIONS entries; a
+ * disabled region comes back with a zero length, which is what vPortStoreTaskMPUSettings() reads as
+ * "no region". The stack region is not reported -- see the note on the implementation in port.c.
+ *
+ * Privileged callers only.
+ */
+    struct xMEMORY_REGION;
+    void vPortGetCurrentTaskMPURegions( struct xMEMORY_REGION * pxRegions ) /* PRIVILEGED_FUNCTION */;
+
 #endif /* configENABLE_MPU == 1 */
 /*-----------------------------------------------------------*/
 
@@ -353,13 +366,18 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
 
 /**
  * @brief SVC numbers.
+ *
+ * DIVERGENCE from upstream: 128 upwards rather than 100 upwards. Nothing about these six numbers
+ * matters except that they lie above the application system call window below -- every use is
+ * symbolic (port.c's SVC_Handler_C, portasm.c, portYIELD(), portRAISE_PRIVILEGE()) -- and moving
+ * them up is what widens that window. See portNUM_APP_SYSTEM_CALLS.
  */
-#define portSVC_ALLOCATE_SECURE_CONTEXT    100
-#define portSVC_FREE_SECURE_CONTEXT        101
-#define portSVC_START_SCHEDULER            102
-#define portSVC_RAISE_PRIVILEGE            103
-#define portSVC_SYSTEM_CALL_EXIT           104
-#define portSVC_YIELD                      105
+#define portSVC_ALLOCATE_SECURE_CONTEXT    128
+#define portSVC_FREE_SECURE_CONTEXT        129
+#define portSVC_START_SCHEDULER            130
+#define portSVC_RAISE_PRIVILEGE            131
+#define portSVC_SYSTEM_CALL_EXIT           132
+#define portSVC_YIELD                      133
 /*-----------------------------------------------------------*/
 
 /**
@@ -367,7 +385,7 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  *
  * DIVERGENCE from upstream. The kernel's own system calls occupy SVC numbers 0 to
  * NUM_SYSTEM_CALLS - 1 (70 at the time of writing, see mpu_syscall_numbers.h) and the port's own
- * occupy 100 upwards, which leaves a free window in between. This port lends that window to the
+ * occupy 128 upwards, which leaves a free window in between. This port lends that window to the
  * application so that it can put a privilege boundary in front of code the kernel knows nothing
  * about -- the heap allocator being the case that forced it: picolibc's malloc bookkeeping lives in
  * privileged_data, so an unprivileged task cannot call malloc()/free() without such a boundary.
@@ -378,6 +396,11 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * through uxSystemCallImplementations[]. What each index means is the application's business; the
  * weak default table in port.c is all zeros, and vSystemCallEnter() rejects a zero entry, so a
  * build that defines no table of its own simply has no application system calls.
+ *
+ * The window was 100 - 70 = 30 numbers wide while the port's own SVCs started at 100. They now start
+ * at 128 (see portSVC_ALLOCATE_SECURE_CONTEXT above) and the window is 58, because the framework had
+ * filled all thirty. That is what the freedom to move them buys; an SVC number is a byte, so 128 is
+ * not the last stop either. Unused slots cost four bytes of flash each in the dispatch table.
  */
 #ifndef portNUM_APP_SYSTEM_CALLS
     #define portNUM_APP_SYSTEM_CALLS       12

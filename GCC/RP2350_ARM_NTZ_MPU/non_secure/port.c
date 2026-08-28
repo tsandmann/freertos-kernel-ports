@@ -2500,6 +2500,76 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
             lIndex++;
         }
     }
+/*-----------------------------------------------------------*/
+
+/* DIVERGENCE from upstream (see README.md): the inverse of the loop above, for the calling task.
+ *
+ * vPortStoreTaskMPUSettings() translates a MemoryRegion_t table into RBAR/RLAR pairs and the table
+ * is not kept anywhere afterwards -- the TCB holds only the encoded form. A task that wants to give
+ * a *new* task the regions it holds itself therefore has nothing to pass to xTaskCreateRestricted(),
+ * and that is what an unprivileged task creating a child needs (pico-frtos/docs/mpu-console.md § 6:
+ * a child that does not inherit its parent's regions faults on its first access to any of them).
+ *
+ * The round trip is exact rather than approximate. Every field below is written by the loop above
+ * from the same masks, and the two address masks are the 32-byte granule the hardware enforces, so
+ * re-encoding what this returns reproduces the RBAR/RLAR pair bit for bit. The one value that is not
+ * simply masked back is the length: RLAR holds the *last* address with its low five bits implied,
+ * which portEXTRACT_LAST_ADDRESS_FROM_RLAR() fills in, so the length comes out rounded up to the
+ * granule -- which is what the region actually covers.
+ *
+ * The stack region (index 0) is deliberately not reported: it describes the *parent's* stack and
+ * handing it to a child would give the child write access to it. The child gets a stack region of
+ * its own from the loop above, or none when its stack falls inside one of the regions returned here
+ * (prvStackIsCoveredByTaskRegion()).
+ */
+    void vPortGetCurrentTaskMPURegions( struct xMEMORY_REGION * pxRegions ) /* PRIVILEGED_FUNCTION */
+    {
+        const xMPU_SETTINGS * pxMpuSettings = xTaskGetMPUSettings( NULL ); /* Calling task's MPU settings. */
+        uint32_t ulRegionNumber;
+
+        for( ulRegionNumber = 1; ulRegionNumber <= portNUM_CONFIGURABLE_REGIONS; ulRegionNumber++ )
+        {
+            const uint32_t ulRBAR = pxMpuSettings->xRegionsSettings[ ulRegionNumber ].ulRBAR;
+            const uint32_t ulRLAR = pxMpuSettings->xRegionsSettings[ ulRegionNumber ].ulRLAR;
+            struct xMEMORY_REGION * pxRegion = &pxRegions[ ulRegionNumber - 1 ];
+
+            if( ( ulRLAR & portMPU_RLAR_REGION_ENABLE ) != portMPU_RLAR_REGION_ENABLE )
+            {
+                /* Disabled: a zero length is what vPortStoreTaskMPUSettings() reads as "no region". */
+                pxRegion->pvBaseAddress = NULL;
+                pxRegion->ulLengthInBytes = 0UL;
+                pxRegion->ulParameters = 0UL;
+                continue;
+            }
+
+            pxRegion->pvBaseAddress = ( void * ) portEXTRACT_FIRST_ADDRESS_FROM_RBAR( ulRBAR );
+            pxRegion->ulLengthInBytes = ( portEXTRACT_LAST_ADDRESS_FROM_RLAR( ulRLAR ) -
+                                          portEXTRACT_FIRST_ADDRESS_FROM_RBAR( ulRBAR ) ) + 1UL;
+            pxRegion->ulParameters = 0UL;
+
+            if( ( ulRBAR & portMPU_RBAR_ACCESS_PERMISSIONS_MASK ) == portMPU_REGION_READ_ONLY )
+            {
+                pxRegion->ulParameters |= tskMPU_REGION_READ_ONLY;
+            }
+
+            if( ( ulRBAR & portMPU_REGION_EXECUTE_NEVER ) != 0UL )
+            {
+                pxRegion->ulParameters |= tskMPU_REGION_EXECUTE_NEVER;
+            }
+
+            #if ( portARMV8M_MINOR_VERSION >= 1 )
+                if( ( ulRLAR & portMPU_RLAR_PRIVILEGED_EXECUTE_NEVER ) != 0UL )
+                {
+                    pxRegion->ulParameters |= tskMPU_REGION_PRIVILEGED_EXECUTE_NEVER;
+                }
+            #endif /* portARMV8M_MINOR_VERSION >= 1 */
+
+            if( ( ulRLAR & portMPU_RLAR_ATTR_INDEX1 ) != 0UL )
+            {
+                pxRegion->ulParameters |= tskMPU_REGION_DEVICE_MEMORY;
+            }
+        }
+    }
 
 #endif /* configENABLE_MPU */
 /*-----------------------------------------------------------*/

@@ -52,7 +52,7 @@ What differs from the sibling port:
    asked for it: handed a pool index it dereferences a small integer and returns nonsense rather
    than failing.
  * `portmacrocommon.h` / `port.c` / `portasm.c`: an **application system call window**. The kernel's
-   own system calls occupy SVC numbers 0 to `NUM_SYSTEM_CALLS - 1` and this port's occupy 100
+   own system calls occupy SVC numbers 0 to `NUM_SYSTEM_CALLS - 1` and this port's occupy 128
    upwards, leaving a free window in between; `portFIRST_APP_SYSTEM_CALL` and
    `portNUM_APP_SYSTEM_CALLS` lend it to the application. `SVC_Handler` compares against
    `portLAST_APP_SYSTEM_CALL + 1` instead of `NUM_SYSTEM_CALLS`, and `vSystemCallEnter()` picks
@@ -64,7 +64,15 @@ What differs from the sibling port:
    picolibc's heap bookkeeping sits in `privileged_data`, so an unprivileged task cannot call
    `malloc()`/`free()` without a privilege boundary, and libstdc++ calls `free()` at the exit of
    every `std::thread`. The application side lives in `pico-frtos/pico-utils/pico/mpu_syscalls.c`;
-   full rationale in `pico-frtos/docs/mpu-syscalls.md`.
+   full rationale in `pico-frtos/docs/mpu-syscalls.md`. The port's own SVC numbers started at 100
+   and were moved to 128 once the framework had filled all thirty slots the smaller gap left; they
+   are referred to symbolically everywhere, so widening the window is exactly that one edit.
+ * `port.c` / `portmacrocommon.h`: `vPortGetCurrentTaskMPURegions()` -- the inverse of
+   `vPortStoreTaskMPUSettings()`, which keeps no copy of the `MemoryRegion_t` table it encodes into
+   RBAR/RLAR pairs. A task that has to give a new task the regions it holds itself has nothing to
+   pass to `xTaskCreateRestricted()` without it, which is what an unprivileged task creating a child
+   needs; the round trip is exact because both directions use the same masks. The stack region is
+   deliberately not reported -- it describes the *parent's* stack.
  * `mpu_wrappers_v2_smp.c` / `mpu_wrappers_smp.h` (**new files, no upstream counterpart**): the MPU
    wrappers for the SMP task API. FreeRTOS V11.3.0 added `xTaskCreateAffinitySet()`,
    `vTaskCoreAffinitySet()` and `vTaskCoreAffinityGet()` without extending the MPU wrapper layer --
