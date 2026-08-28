@@ -73,6 +73,16 @@ What differs from the sibling port:
    pass to `xTaskCreateRestricted()` without it, which is what an unprivileged task creating a child
    needs; the round trip is exact because both directions use the same masks. The stack region is
    deliberately not reported -- it describes the *parent's* stack.
+ * `port.c`: `xPortIsAuthorizedToAccessBuffer()` also grants **read-only access to the unprivileged
+   flash**. Upstream walks the calling task's own `xRegionsSettings[]` and nothing else, so it never
+   sees the four regions `prvSetupMPU()` programs globally -- one of which is read-only *for both
+   privilege levels* and covers `.rodata`. Refusing a pointer into it is a false negative: the
+   caller can copy the same bytes into its own buffer and pass that, so the check buys a copy rather
+   than isolation, and whether a `const` argument arrives as the caller's pointer or as a copy can
+   depend on the workload. Read requests only, the unprivileged range only (privileged flash stays
+   refused, or a syscall that copies a buffer out would disclose privileged code), and the
+   0x10000000 mapping only. It runs after the region loop, so a buffer in the task's own stack or
+   heap pays nothing.
  * `mpu_wrappers_v2_smp.c` / `mpu_wrappers_smp.h` (**new files, no upstream counterpart**): the MPU
    wrappers for the SMP task API. FreeRTOS V11.3.0 added `xTaskCreateAffinitySet()`,
    `vTaskCoreAffinitySet()` and `vTaskCoreAffinityGet()` without extending the MPU wrapper layer --

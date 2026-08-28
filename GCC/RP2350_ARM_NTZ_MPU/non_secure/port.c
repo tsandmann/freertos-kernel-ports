@@ -2581,6 +2581,20 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                                                 uint32_t ulAccessRequested ) /* PRIVILEGED_FUNCTION */
 
     {
+        /* DIVERGENCE: the read-only flash fallback below needs the bounds of the region that
+         * prvSetupMPU() programs into portUNPRIVILEGED_FLASH_REGION. */
+        #if defined( __ARMCC_VERSION )
+
+            /* Declaration when these variable are defined in code instead of being
+             * exported from linker scripts. */
+            extern uint32_t * __syscalls_flash_start__;
+            extern uint32_t * __unprivileged_flash_end__;
+        #else
+            /* Declaration when these variable are exported from linker scripts. */
+            extern uint32_t __syscalls_flash_start__[];
+            extern uint32_t __unprivileged_flash_end__[];
+        #endif /* defined( __ARMCC_VERSION ) */
+
         uint32_t i, ulBufferStartAddress, ulBufferEndAddress;
         BaseType_t xAccessGranted = pdFALSE;
         const xMPU_SETTINGS * xTaskMpuSettings = xTaskGetMPUSettings( NULL ); /* Calling task's MPU settings. */
@@ -2622,6 +2636,45 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                             break;
                         }
                     }
+                }
+
+                /* DIVERGENCE: read-only access to the unprivileged flash is granted even though it
+                 * is not one of the task's own regions.
+                 *
+                 * The loop above walks xRegionsSettings[] only, i.e. the regions configured per
+                 * task. The four regions prvSetupMPU() programs globally are invisible to it, and
+                 * one of them -- portUNPRIVILEGED_FLASH_REGION -- is portMPU_REGION_READ_ONLY, so
+                 * the MPU already lets an unprivileged task read every byte of it. Refusing a
+                 * pointer into it here is therefore a false negative: the caller can memcpy the
+                 * same bytes into a buffer of its own and pass that instead, which is exactly what
+                 * a caller passing a string literal is forced to do today. It buys no isolation,
+                 * only a copy -- and one that is easy to forget, because whether a const argument
+                 * reaches the boundary as the caller's pointer or as a copy can depend on the
+                 * workload (stdio hands large fwrite() payloads straight through to write()).
+                 *
+                 * Three limits are deliberate:
+                 *  - Read only. A write request fails portIS_AUTHORIZED against a read-only
+                 *    permission, which matches how the region is programmed.
+                 *  - The unprivileged flash only. portPRIVILEGED_FLASH_REGION covers
+                 *    __privileged_functions_start__..__privileged_functions_end__ and is
+                 *    privileged-read-only; granting it would turn any syscall that copies a buffer
+                 *    out into a disclosure primitive for privileged code.
+                 *  - The 0x10000000 mapping only. The linker symbols describe that alias, so a
+                 *    pointer into an XIP alias window is still refused -- as it must be, since the
+                 *    region does not cover those addresses either.
+                 *
+                 * It runs after the loop, so the common case -- a buffer in the task's own stack or
+                 * heap -- pays nothing for it. */
+                if( ( xAccessGranted == pdFALSE ) &&
+                    ( portIS_AUTHORIZED( ulAccessRequested, tskMPU_READ_PERMISSION ) ) &&
+                    portIS_ADDRESS_WITHIN_RANGE( ulBufferStartAddress,
+                                                 ( uint32_t ) __syscalls_flash_start__,
+                                                 ( uint32_t ) __unprivileged_flash_end__ ) &&
+                    portIS_ADDRESS_WITHIN_RANGE( ulBufferEndAddress,
+                                                 ( uint32_t ) __syscalls_flash_start__,
+                                                 ( uint32_t ) __unprivileged_flash_end__ ) )
+                {
+                    xAccessGranted = pdTRUE;
                 }
             }
         }
