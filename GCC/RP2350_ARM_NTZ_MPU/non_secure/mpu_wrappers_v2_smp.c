@@ -26,35 +26,19 @@
  */
 
 /*
- * MPU wrappers (v2) for the SMP task API -- the part FreeRTOS V11.3.0 does not provide.
+ * MPU wrappers (v2) for the SMP task API -- the part upstream FreeRTOS V11.3.0 does not provide.
  * ====================================================================================
  *
  * Upstream added the SMP task API (xTaskCreateAffinitySet(), vTaskCoreAffinitySet(), ...) without
  * extending the MPU wrapper layer: neither mpu_wrappers.h nor mpu_wrappers_v2.c mentions any of
- * those names, and neither file contains a single occurrence of configNUMBER_OF_CORES. There is no
- * #error guarding the combination either -- it simply compiles and then misbehaves.
- *
- * The failure is silent and remote from its cause. Under configUSE_MPU_WRAPPERS_V1 == 0 a task
- * handle handed to application code is not a TCB pointer but an index into xKernelObjectPool, and
- * only the MPU_<API>() wrappers ever populate that pool. A task created through the unwrapped SMP
- * entry points therefore runs correctly but has no pool index, so every later wrapper call that has
- * to map its TCB back to an external handle yields NULL -- xTaskGetCurrentTaskHandle() included.
- * Observed consequence on this port: the pico-sdk's
- *
- *     hard_assert( xSemaphoreGetMutexHolder( self->lock_mutex ) != xTaskGetCurrentTaskHandle() )
- *
- * in async_context_freertos_execute_sync() fires during cyw43 bring-up, because an unheld mutex and
- * an unregistered caller both come back as NULL and the two therefore compare equal.
+ * those names, and neither file contains a single occurrence of configNUMBER_OF_CORES.
  *
  * Why this file exists in this form
  * ---------------------------------
  * The pool helpers (MPU_GetFreeIndexInKernelObjectPool(), MPU_StoreTaskHandleAtIndex(), ...) are
  * static to mpu_wrappers_v2.c, so the additions have to share its translation unit. Including the
  * upstream .c here and appending to it keeps third_party/FreeRTOS-Kernel bit-identical to its
- * V11.3.0 tag -- that submodule tracks upstream FreeRTOS and cannot carry local commits. The
- * alternative, patching the kernel tree, would have meant a patch re-applied on every checkout and
- * in CI. library.cmake compiles this file INSTEAD OF the upstream one; compiling both is a
- * duplicate-symbol link error, which is the intended way to notice a botched build change.
+ * V11.3.0 tag.
  *
  * The four wrappers below are privileged direct wrappers, not system calls -- the same class as
  * upstream's MPU_xTaskCreate() / MPU_xTaskCreateStatic() / MPU_vTaskPrioritySet(), which is why
@@ -62,11 +46,6 @@
  * vSystemCallEnter(). Task creation and affinity changes are privileged operations; an
  * unprivileged caller faults on the privileged_functions region, exactly as it does for
  * xTaskCreate() upstream.
- *
- * KNOWN GAP (Stufe B): xTaskCreateRestrictedAffinitySet() and xTaskCreateRestrictedStaticAffinitySet()
- * (task.h, guarded by portUSING_MPU_WRAPPERS) are unwrapped for the same reason and are not covered
- * here -- nothing calls them yet. They will be needed as soon as unprivileged tasks get a core
- * affinity. See docs/mpu-port.md.
  *
  * MAINTENANCE: coupled to the kernel version, like any patch would be. On a kernel bump, re-check
  * that MPU_GetFreeIndexInKernelObjectPool(), MPU_SetIndexFreeInKernelObjectPool(),
@@ -129,37 +108,8 @@
 #undef MPU_uxTaskGetStackHighWaterMarkImpl
 #undef MPU_uxTaskGetStackHighWaterMark2Impl
 
-/* Stufe A of the MPU roll-out ("MPU on, every task privileged") is not reachable through
- * portPRIVILEGE_BIT alone, because the pico-sdk and the libraries it vendors know nothing about that
- * bit and create tasks of their own without it:
- *
- *   lwip/src/api/tcpip.c:674 -> sys_thread_new()          -> xTaskCreate()                 (prio 14)
- *   pico_async_context/async_context_freertos.c:124/148   -> xTaskCreateStatic()/xTaskCreate()
- *   pico_flash/flash.c:151/155                            -> xTaskCreate[Static]AffinitySet()
- *
- * The two failure modes differ and both were observed on hardware during cyw43_arch_init():
- *
- *  - MPU_xTaskCreate() *rejects* a missing bit and returns pdFAIL, so lwIP's tcpip thread is never
- *    created and lwIP calls panic( "task creation failed" ).
- *  - MPU_xTaskCreateStatic() does not check the bit at all, so the async-context task is created
- *    UNPRIVILEGED and faults on the first global it touches -- seen as DACCVIOL at an lwIP variable,
- *    escalated to a double fault.
- *
- * Forcing the bit in the wrappers fixes both at once, and it has to happen here rather than deeper
- * in the port: pxPortInitialiseStack() runs only after MPU_xTaskCreate() has already decided to
- * reject. Every creation path from application or SDK code goes through a wrapper, so the coverage
- * is complete; the kernel's own idle and timer tasks set the bit themselves.
- *
- * xTaskCreateRestricted() and xTaskCreateRestrictedStatic() are NOT affected: creating an
- * unprivileged task is what they are for, and they are the only entry points that take a
- * MemoryRegion_t table -- which an unprivileged task cannot do without. Unprivileged tasks therefore
- * do not need this switch turned off; it can stay on as a safety net for third-party code.
- *
- * Set portFORCE_TASK_PRIVILEGE to 0 in FreeRTOSConfig.h only if omitting portPRIVILEGE_BIT in a plain
- * xTaskCreate() should mean "unprivileged". Every SDK-created task listed above then loses its
- * privilege as collateral -- rejection for the dynamic ones, an unprivileged task with no region
- * table for the static ones -- so each would have to be dealt with individually first.
- */
+/* Set portFORCE_TASK_PRIVILEGE to 0 in FreeRTOSConfig.h only if omitting portPRIVILEGE_BIT in a plain
+ * xTaskCreate() should mean "unprivileged". */
 #ifndef portFORCE_TASK_PRIVILEGE
     #define portFORCE_TASK_PRIVILEGE    1
 #endif
@@ -267,19 +217,7 @@
 
 /*-----------------------------------------------------------*/
 
-/* Handle-tolerant replacements for three wrappers the framework feeds internal handles.
- *
- * Where those come from: MPU_uxTaskGetSystemStateImpl() forwards the TaskStatus_t array unchanged, so
- * TaskStatus_t::xHandle is a raw TCB pointer; and pxGetTaskFromStack() (pico-utils' addition inside
- * tasks.c) returns one by construction. Both feed the fault handler's diagnostics --
- * print_stack_usage() calls uxTaskGetStackHighWaterMark( xHandle ), and HardFault_HandlerC() calls
- * pcTaskGetName( pxGetTaskFromStack( sp ) ). Upstream's wrappers reject anything that is not a valid
- * pool index, which is not an error but a silent wrong answer: every task reports "Stack free: 0
- * bytes" and the active-task name comes out empty. Both were observed exactly that way on hardware.
- *
- * Leaving TaskStatus_t::xHandle as the raw pointer is deliberate -- converting it in
- * uxTaskGetSystemState() would work too, but it would turn the TCB address in the crash dump into a
- * small pool index and cost the ability to cross-reference it against pxCurrentTCBs[]. */
+/* Handle-tolerant replacements for three wrappers the framework feeds internal handles. */
 
     #if ( INCLUDE_uxTaskGetStackHighWaterMark == 1 )
 
@@ -525,11 +463,11 @@
     #endif /* ( configSUPPORT_STATIC_ALLOCATION == 1 ) && ( configNUMBER_OF_CORES > 1 ) && ( configUSE_CORE_AFFINITY == 1 ) */
 /*-----------------------------------------------------------*/
 
-/* The restricted pair below is what stage B runs on: xTaskCreateRestricted[Static]() is the only
- * kernel entry point that takes a MemoryRegion_t table, and the AffinitySet spellings are the only
- * ones that also pin the task to a core. Upstream wraps the two plain forms (mpu_wrappers_v2.c:1771
- * and :1817) but not these, for the same reason it misses the four above: the SMP task API arrived
- * in V11.3.0 and the wrapper layer was not extended with it.
+/* xTaskCreateRestricted[Static]() is the only kernel entry point that takes a MemoryRegion_t table, 
+ * and the AffinitySet spellings are the only ones that also pin the task to a core. 
+ * Upstream wraps the two plain forms (mpu_wrappers_v2.c:1771 and :1817) but not these, for the same
+ * reason it misses the four above: the SMP task API arrived in V11.3.0 and the wrapper layer was not 
+ * extended with it.
  *
  * Unlike MPU_xTaskCreate() and its siblings, these deliberately do NOT apply
  * portFORCE_TASK_PRIVILEGE. Creating an unprivileged task is exactly their purpose, so

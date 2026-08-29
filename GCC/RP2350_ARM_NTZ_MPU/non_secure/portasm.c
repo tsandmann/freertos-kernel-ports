@@ -1,5 +1,5 @@
 /*
- * FreeRTOS Kernel <DEVELOPMENT BRANCH>
+ * FreeRTOS Kernel V11.3.0
  * Copyright (C) 2021 Amazon.com, Inc. or its affiliates. All Rights Reserved.
  *
  * SPDX-License-Identifier: MIT
@@ -78,8 +78,26 @@
             "    ldr r1, =0xe000ed98                          \n" /* r1 = 0xe000ed98 [Location of RNR]. */
             "    ldr r2, =0xe000ed9c                          \n" /* r2 = 0xe000ed9c [Location of RBAR]. */
             "                                                 \n"
-            "    movs r3, #4                                  \n" /* r3 = 4. */
-            "    str r3, [r1]                                 \n" /* Program RNR = 4. */
+            /* Five per-task regions -- the stack region plus portNUM_CONFIGURABLE_REGIONS.
+             *
+             * Two bursts, and the split is not free choice. MPU_RBAR_A1/A2/A3 do NOT address
+             * RNR+1..RNR+3: each selects the region given by MPU_RNR[7:2]:n, so the low two bits of
+             * RNR are *replaced* by the alias index. A four-register burst therefore only works from
+             * an RNR that is a multiple of four -- from RNR = 3 it writes regions 3, 1, 2, 3 and
+             * silently destroys two of the fixed regions prvSetupMPU() programmed.
+             *
+             * MPU_RBAR itself uses the full RNR, so the stack region is programmed on its own and
+             * the four configurable ones as one aligned burst from RNR = 4.
+             *
+             * The 16-region path below is unaffected: it picks up at region 8, still a multiple of
+             * four, and the TCB pointer has advanced by the same five pairs these two bursts wrote. */
+            "    movs r3, #3                                  \n" /* r3 = 3 [portSTACK_REGION]. */
+            "    str r3, [r1]                                 \n" /* Program RNR = 3. */
+            "    ldmia r0!, {r4-r5}                           \n" /* Read the stack region's RBAR/RLAR from TCB. */
+            "    stmia r2, {r4-r5}                            \n" /* Write it through RBAR/RLAR -- no alias, full RNR. */
+            "                                                 \n"
+            "    movs r3, #4                                  \n" /* r3 = 4 [portFIRST_CONFIGURABLE_REGION]. */
+            "    str r3, [r1]                                 \n" /* Program RNR = 4 -- a multiple of 4, see above. */
             "    ldmia r0!, {r4-r11}                          \n" /* Read 4 sets of RBAR/RLAR registers from TCB. */
             "    stmia r2, {r4-r11}                           \n" /* Write 4 set of RBAR/RLAR registers using alias registers. */
             "                                                 \n"
@@ -385,8 +403,26 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "    ldr r1, =0xe000ed98                          \n" /* r1 = 0xe000ed98 [Location of RNR]. */
             "    ldr r2, =0xe000ed9c                          \n" /* r2 = 0xe000ed9c [Location of RBAR]. */
             "                                                 \n"
-            "    movs r3, #4                                  \n" /* r3 = 4. */
-            "    str r3, [r1]                                 \n" /* Program RNR = 4. */
+            /* Five per-task regions -- the stack region plus portNUM_CONFIGURABLE_REGIONS.
+             *
+             * Two bursts, and the split is not free choice. MPU_RBAR_A1/A2/A3 do NOT address
+             * RNR+1..RNR+3: each selects the region given by MPU_RNR[7:2]:n, so the low two bits of
+             * RNR are *replaced* by the alias index. A four-register burst therefore only works from
+             * an RNR that is a multiple of four -- from RNR = 3 it writes regions 3, 1, 2, 3 and
+             * silently destroys two of the fixed regions prvSetupMPU() programmed.
+             *
+             * MPU_RBAR itself uses the full RNR, so the stack region is programmed on its own and
+             * the four configurable ones as one aligned burst from RNR = 4.
+             *
+             * The 16-region path below is unaffected: it picks up at region 8, still a multiple of
+             * four, and the TCB pointer has advanced by the same five pairs these two bursts wrote. */
+            "    movs r3, #3                                  \n" /* r3 = 3 [portSTACK_REGION]. */
+            "    str r3, [r1]                                 \n" /* Program RNR = 3. */
+            "    ldmia r0!, {r4-r5}                           \n" /* Read the stack region's RBAR/RLAR from TCB. */
+            "    stmia r2, {r4-r5}                            \n" /* Write it through RBAR/RLAR -- no alias, full RNR. */
+            "                                                 \n"
+            "    movs r3, #4                                  \n" /* r3 = 4 [portFIRST_CONFIGURABLE_REGION]. */
+            "    str r3, [r1]                                 \n" /* Program RNR = 4 -- a multiple of 4, see above. */
             "    ldmia r0!, {r4-r11}                          \n" /* Read 4 sets of RBAR/RLAR registers from TCB. */
             "    stmia r2, {r4-r11}                           \n" /* Write 4 set of RBAR/RLAR registers using alias registers. */
             "                                                 \n"
@@ -587,9 +623,9 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "    b vSystemCallExit          \n"
             "                               \n"
             : /* No outputs. */
-            /* DIVERGENCE from upstream: the bound is portLAST_APP_SYSTEM_CALL + 1, not
-             * NUM_SYSTEM_CALLS, so that the application system call window right above the kernel's
-             * own numbers reaches vSystemCallEnter() too. See portmacrocommon.h. */
+            /* The bound is portLAST_APP_SYSTEM_CALL + 1, so that the application 
+             * system call window right above the kernel's own numbers reaches 
+             * vSystemCallEnter() too. See portmacrocommon.h. */
             : "i" ( portLAST_APP_SYSTEM_CALL + 1 ), "i" ( portSVC_SYSTEM_CALL_EXIT )
             : "r0", "r1", "r2", "memory"
         );

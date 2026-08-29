@@ -1,5 +1,5 @@
 /*
- * FreeRTOS Kernel <DEVELOPMENT BRANCH>
+ * FreeRTOS Kernel V11.3.0
  * Copyright (C) 2021 Amazon.com, Inc. or its affiliates. All Rights Reserved.
  * Copyright (c) 2024 Raspberry Pi (Trading) Ltd.
  *
@@ -297,16 +297,9 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
  * the idle task, long after the task stopped executing. Immediately afterwards the kernel frees the
  * TCB and, for tskSTATICALLY_ALLOCATED_STACK_ONLY, leaves the stack alone.
  *
- * Which is exactly the gap this port needs closed. xTaskCreateRestricted() -- the only entry point
- * that takes a MemoryRegion_t table, so the only way to an unprivileged task -- does not allocate
- * the stack and never frees it. Without this hook the caller would have to hand over storage that
- * outlives the task, i.e. leak one stack per thread. With it, pico-gthr allocates the stack like
- * any other thread's and releases it here.
- *
  * The macro reads pvThreadLocalStoragePointers straight out of the TCB. It expands inside tasks.c,
  * where TCB_t is complete, and the FreeRTOS TLS array is the one per-task store that survives the
- * task's execution -- a C++ thread_local cannot serve here, because it would resolve against the
- * idle task that is running the hook. Upstream's TriCore port reaches into the TCB the same way.
+ * task's execution. Upstream's TriCore port reaches into the TCB the same way.
  *
  * Deliberately NOT defined in the non-MPU port: nothing there creates a restricted task, so the
  * hook would only cost a call per task deletion. See RP2350_ARM_NTZ_MPU/README.md. */

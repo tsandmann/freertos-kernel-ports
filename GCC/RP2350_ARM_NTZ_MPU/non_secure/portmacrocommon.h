@@ -1,5 +1,5 @@
 /*
- * FreeRTOS Kernel <DEVELOPMENT BRANCH>
+ * FreeRTOS Kernel V11.3.0
  * Copyright (C) 2021 Amazon.com, Inc. or its affiliates. All Rights Reserved.
  *
  * SPDX-License-Identifier: MIT
@@ -145,15 +145,13 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
 
 /* MPU regions.
  *
- * DIVERGENCE from upstream, twice over, and both changes buy back one region:
- *
  * 1. Upstream describes the syscalls flash and the unprivileged flash with two regions although
  *    their settings are byte-identical (read only for both privilege levels, normal memory,
- *    executable). It has to: a port's linker script need not place the two sections next to each
- *    other. Ours does -- pico-framework/linker/mpu/ lays them out adjacently and asserts it -- so
- *    one region covers both. Nothing else depended on the split: what actually guards the system
- *    call path is the symbol comparison in vSystemCallEnter(), which tests the SVC's PC against
- *    __syscalls_flash_start__/__syscalls_flash_end__ and never looks at an MPU region.
+ *    executable). Upstream's linker script need not place the two sections next to each
+ *    other. Ours does, so one region covers both. Nothing else depended on the split: 
+ *    what actually guards the system call path is the symbol comparison in vSystemCallEnter(),
+ *    which tests the SVC's PC against __syscalls_flash_start__/__syscalls_flash_end__ and never 
+ *    looks at an MPU region.
  *
  * 2. The region freed that way holds SIO_NONSEC_BASE, so that unprivileged code can read CPUID and
  *    therefore reach a thread_local at all -- __aeabi_read_tp() needs the core number. It cannot be
@@ -161,17 +159,25 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  *    32-byte granule would take GPIO_OUT with it. The non-secure mirror is a bank this firmware
  *    never touches, and the datasheet (§ 3.1.1) allows secure accesses to it explicitly. Fixed
  *    rather than per-task because every unprivileged task that touches any thread_local needs it,
- *    and spending a configurable region on it would take every task's one free slot. 64 bytes and
+ *    and spending a configurable region on it would take a task's slot for good. 64 bytes and
  *    read/write rather than the 32 read-only bytes CPUID alone would need: ACCESSCTRL.GPIO_NSMASK
  *    gates this bank per pin and resets to "all Secure-only", so the region grants nothing by
  *    itself -- see the long comment at prvSetupMPU() in port.c.
+ *
+ * 3. The privileged flash region is gone, and with it the fourth per-task region arrived. Upstream
+ *    programs privileged flash as "privileged read only", and on this configuration that grants
+ *    nothing the rest of the setup does not already grant. MPU_CTRL.PRIVDEFENA is set, so
+ *    privileged code reaches unmapped memory through the default map -- where flash is readable and
+ *    executable -- and unprivileged code is denied there, which is exactly what the region did for
+ *    privileged flash. What is given up is the read-only half, i.e. privileged code may now write
+ *    to privileged flash; on XIP flash a store cannot program anything, so what is lost is a
+ *    diagnostic (a clean MemManage naming the address), not a protection.
  */
-#define portPRIVILEGED_FLASH_REGION                   ( 0UL )
-#define portUNPRIVILEGED_FLASH_REGION                 ( 1UL ) /* syscalls flash included, see above */
-#define portUNPRIVILEGED_SIO_NONSEC_REGION            ( 2UL )
-#define portPRIVILEGED_RAM_REGION                     ( 3UL )
-#define portSTACK_REGION                              ( 4UL )
-#define portFIRST_CONFIGURABLE_REGION                 ( 5UL )
+#define portUNPRIVILEGED_FLASH_REGION                 ( 0UL ) /* syscalls flash included, see above */
+#define portUNPRIVILEGED_SIO_NONSEC_REGION            ( 1UL )
+#define portPRIVILEGED_RAM_REGION                     ( 2UL )
+#define portSTACK_REGION                              ( 3UL )
+#define portFIRST_CONFIGURABLE_REGION                 ( 4UL )
 #define portLAST_CONFIGURABLE_REGION                  ( configTOTAL_MPU_REGIONS - 1UL )
 #define portNUM_CONFIGURABLE_REGIONS                  ( ( portLAST_CONFIGURABLE_REGION - portFIRST_CONFIGURABLE_REGION ) + 1 )
 #define portTOTAL_NUM_REGIONS                         ( portNUM_CONFIGURABLE_REGIONS + 1 )       /* Plus one to make space for the stack region. */
@@ -181,9 +187,9 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * 8-bit values encoded as follows:
  *  Bit[7:4] - 0000 - Device Memory
  *  Bit[3:2] - 00 --> Device-nGnRnE
- *              01 --> Device-nGnRE
- *              10 --> Device-nGRE
- *              11 --> Device-GRE
+ *             01 --> Device-nGnRE
+ *             10 --> Device-nGRE
+ *             11 --> Device-GRE
  *  Bit[1:0] - 00, Reserved.
  */
 #define portMPU_DEVICE_MEMORY_nGnRnE                  ( 0x00 )       /* 0000 0000 */
@@ -325,7 +331,7 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
     typedef struct MPU_SETTINGS
     {
         uint32_t ulMAIR0;                                              /**< MAIR0 for the task containing attributes for all the 4 per task regions. */
-        MPURegionSettings_t xRegionsSettings[ portTOTAL_NUM_REGIONS ]; /**< Settings for 4 per task regions. */
+        MPURegionSettings_t xRegionsSettings[ portTOTAL_NUM_REGIONS ]; /**< Settings for the per task regions. */
         uint32_t ulContext[ MAX_CONTEXT_SIZE + portDCP_CONTEXT_SIZE ];
         uint32_t ulTaskFlags;
 
@@ -340,10 +346,10 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
 /**
  * @brief Read back the calling task's configurable MPU regions in MemoryRegion_t form.
  *
- * DIVERGENCE from upstream: the inverse of vPortStoreTaskMPUSettings(), which keeps no copy of the
+ * The inverse of vPortStoreTaskMPUSettings(), which keeps no copy of the
  * table it was given. @p pxRegions must have room for portNUM_CONFIGURABLE_REGIONS entries; a
  * disabled region comes back with a zero length, which is what vPortStoreTaskMPUSettings() reads as
- * "no region". The stack region is not reported -- see the note on the implementation in port.c.
+ * "no region". The stack region is not reported.
  *
  * Privileged callers only.
  */
@@ -367,10 +373,8 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
 /**
  * @brief SVC numbers.
  *
- * DIVERGENCE from upstream: 128 upwards rather than 100 upwards. Nothing about these six numbers
- * matters except that they lie above the application system call window below -- every use is
- * symbolic (port.c's SVC_Handler_C, portasm.c, portYIELD(), portRAISE_PRIVILEGE()) -- and moving
- * them up is what widens that window. See portNUM_APP_SYSTEM_CALLS.
+ * 128 upwards, nothing about these six numbers matters except that they lie above the application 
+ * system call window below . See portNUM_APP_SYSTEM_CALLS.
  */
 #define portSVC_ALLOCATE_SECURE_CONTEXT    128
 #define portSVC_FREE_SECURE_CONTEXT        129
@@ -383,24 +387,16 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
 /**
  * @brief Application-defined system calls.
  *
- * DIVERGENCE from upstream. The kernel's own system calls occupy SVC numbers 0 to
- * NUM_SYSTEM_CALLS - 1 (70 at the time of writing, see mpu_syscall_numbers.h) and the port's own
+ * The kernel's own system calls occupy SVC numbers 0 to NUM_SYSTEM_CALLS - 1 and the port's own
  * occupy 128 upwards, which leaves a free window in between. This port lends that window to the
  * application so that it can put a privilege boundary in front of code the kernel knows nothing
- * about -- the heap allocator being the case that forced it: picolibc's malloc bookkeeping lives in
- * privileged_data, so an unprivileged task cannot call malloc()/free() without such a boundary.
- * Rationale and the full design in pico-frtos/docs/mpu-syscalls.md.
+ * about.
  *
  * The port supplies only the mechanism: it dispatches numbers portFIRST_APP_SYSTEM_CALL and up
  * through uxAppSystemCallImplementations[] (see port.c), exactly as it dispatches the kernel's own
  * through uxSystemCallImplementations[]. What each index means is the application's business; the
  * weak default table in port.c is all zeros, and vSystemCallEnter() rejects a zero entry, so a
  * build that defines no table of its own simply has no application system calls.
- *
- * The window was 100 - 70 = 30 numbers wide while the port's own SVCs started at 100. They now start
- * at 128 (see portSVC_ALLOCATE_SECURE_CONTEXT above) and the window is 58, because the framework had
- * filled all thirty. That is what the freedom to move them buys; an SVC number is a byte, so 128 is
- * not the last stop either. Unused slots cost four bytes of flash each in the dispatch table.
  */
 #ifndef portNUM_APP_SYSTEM_CALLS
     #define portNUM_APP_SYSTEM_CALLS       12

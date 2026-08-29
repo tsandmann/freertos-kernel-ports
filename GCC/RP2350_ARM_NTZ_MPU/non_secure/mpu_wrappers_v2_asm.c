@@ -1,5 +1,5 @@
 /*
- * FreeRTOS Kernel <DEVELOPMENT BRANCH>
+ * FreeRTOS Kernel V11.3.0
  * Copyright (C) 2021 Amazon.com, Inc. or its affiliates. All Rights Reserved.
  *
  * SPDX-License-Identifier: MIT
@@ -30,12 +30,11 @@
  * traps into the kernel through an SVC, so the declared parameters are never referenced by name --
  * they are simply the registers the SVC handler forwards. Under the framework's -Wextra that is one
  * -Wunused-parameter per parameter, several hundred in this file, and the firmware build's gate is
- * a warning-free log. Upstream code, so the diagnostic is switched off file-wide instead.
- * Local deviation from upstream; see the port README. */
+ * a warning-free log. Upstream code, so the diagnostic is switched off file-wide instead. */
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 /* Defining MPU_WRAPPERS_INCLUDED_FROM_API_FILE prevents task.h from redefining
- * all the API functions to use the MPU wrappers.  That should only be done when
+ * all the API functions to use the MPU wrappers. That should only be done when
  * task.h is included from an application file. */
 #define MPU_WRAPPERS_INCLUDED_FROM_API_FILE
 

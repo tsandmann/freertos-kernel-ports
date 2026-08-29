@@ -43,14 +43,7 @@
  * The per-core idle tasks and the timer service task are created inside tasks.c / timers.c, i.e.
  * with MPU_WRAPPERS_INCLUDED_FROM_API_FILE defined, so they go through the raw kernel API and no
  * MPU_<API>() wrapper ever gives them a pool index. Under wrappers v2 that makes them invisible to
- * every handle-returning wrapper: xTaskGetHandle( "IDLE0" ) comes back NULL rather than as a handle.
- *
- * That failure is worse than a missing feature, because NULL is a meaningful task handle -- it means
- * "the calling task". Code along the lines of
- *
- *     vTaskCoreAffinitySet( xTaskGetHandle( "IDLE0" ), 1 );
- *
- * therefore does not fail; it silently pins the caller instead of the idle task.
+ * every handle-returning wrapper: xTaskGetHandle("IDLE0") comes back NULL rather than as a handle.
  *
  * Call this once from a privileged context after the scheduler has started (the idle and timer tasks
  * do not exist before that) and before the first attempt to look one of those tasks up by name.
@@ -68,8 +61,7 @@
  * failing. Anything reaching past the wrapper layer has to resolve the handle first.
  *
  * Accepts both spellings (pool index and raw TCB pointer -- upstream leaks the latter in places) and
- * returns NULL for anything that is neither. Rationale and the safety argument for that tolerance:
- * prvPortResolveTaskHandle() in mpu_wrappers_v2_smp.c.
+ * returns NULL for anything that is neither.
  */
     TaskHandle_t MPU_xPortResolveTaskHandle( TaskHandle_t xTask ) PRIVILEGED_FUNCTION;
 

@@ -1,6 +1,6 @@
 /* clang-format off */
 /*
- * FreeRTOS Kernel <DEVELOPMENT BRANCH>
+ * FreeRTOS Kernel V11.3.0
  * Copyright (C) 2021 Amazon.com, Inc. or its affiliates. All Rights Reserved.
  * Copyright (c) 2024 Raspberry Pi (Trading) Ltd.
  * Copyright 2025 Arm Limited and/or its affiliates
@@ -737,10 +737,10 @@ PRIVILEGED_DATA volatile uint32_t ulCriticalNestings[ configNUMBER_OF_CORES ] = 
             /* Restart SysTick. */
             portNVIC_SYSTICK_CTRL_REG |= portNVIC_SYSTICK_ENABLE_BIT;
 
-            /* Sleep until something happens.  configPRE_SLEEP_PROCESSING() can
+            /* Sleep until something happens. configPRE_SLEEP_PROCESSING() can
              * set its parameter to 0 to indicate that its implementation contains
              * its own wait for interrupt or wait for event instruction, and so wfi
-             * should not be executed again.  However, the original expected idle
+             * should not be executed again. However, the original expected idle
              * time variable must remain unmodified, so a copy is taken. */
             xModifiableIdleTime = xExpectedIdleTime;
             configPRE_SLEEP_PROCESSING( xModifiableIdleTime );
@@ -755,9 +755,9 @@ PRIVILEGED_DATA volatile uint32_t ulCriticalNestings[ configNUMBER_OF_CORES ] = 
             configPOST_SLEEP_PROCESSING( xExpectedIdleTime );
 
             /* Upstream briefly re-enables interrupts here so that the one which ended
-             * the sleep runs before the bookkeeping below.  This port deliberately does
+             * the sleep runs before the bookkeeping below. This port deliberately does
              * not: interrupts stay masked until vTaskStepTick() further down has caught
-             * xTickCount up with the suppressed ticks.  An ISR taken before that point
+             * xTickCount up with the suppressed ticks. An ISR taken before that point
              * still sees the tick count frozen at the moment the sleep began -- and
              * xTaskGetTickCountFromISR() hands that stale value straight to callers.
              * xTimerResetFromISR() and its siblings pass it to the timer daemon as the
@@ -785,7 +785,7 @@ PRIVILEGED_DATA volatile uint32_t ulCriticalNestings[ configNUMBER_OF_CORES ] = 
                 uint32_t ulCalculatedLoadValue;
 
                 /* The tick interrupt ended the sleep (or is now pending), and
-                 * a new tick period has started.  Reset portNVIC_SYSTICK_LOAD_REG
+                 * a new tick period has started. Reset portNVIC_SYSTICK_LOAD_REG
                  * with whatever remains of the new tick period. */
                 ulCalculatedLoadValue = ( ulTimerCountsForOneTick - 1UL ) - ( ulReloadValue - portNVIC_SYSTICK_CURRENT_VALUE_REG );
 
@@ -816,7 +816,7 @@ PRIVILEGED_DATA volatile uint32_t ulCriticalNestings[ configNUMBER_OF_CORES ] = 
                 #if ( portNVIC_SYSTICK_CLK_BIT_CONFIG != portNVIC_SYSTICK_CLK_BIT )
                 {
                     /* If the SysTick is not using the core clock, the current-
-                     * value register might still be zero here.  In that case, the
+                     * value register might still be zero here. In that case, the
                      * SysTick didn't load from the reload register, and there are
                      * ulReloadValue decrements remaining in the expected idle
                      * time, not zero. */
@@ -842,9 +842,9 @@ PRIVILEGED_DATA volatile uint32_t ulCriticalNestings[ configNUMBER_OF_CORES ] = 
             }
 
             /* Restart SysTick so it runs from portNVIC_SYSTICK_LOAD_REG again,
-             * then set portNVIC_SYSTICK_LOAD_REG back to its standard value.  If
+             * then set portNVIC_SYSTICK_LOAD_REG back to its standard value. If
              * the SysTick is not using the core clock, temporarily configure it to
-             * use the core clock.  This configuration forces the SysTick to load
+             * use the core clock. This configuration forces the SysTick to load
              * from portNVIC_SYSTICK_LOAD_REG immediately instead of at the next
              * cycle of the other clock.  Then portNVIC_SYSTICK_LOAD_REG is ready
              * to receive the standard value immediately. */
@@ -857,12 +857,12 @@ PRIVILEGED_DATA volatile uint32_t ulCriticalNestings[ configNUMBER_OF_CORES ] = 
             #else
             {
                 /* The temporary usage of the core clock has served its purpose,
-                 * as described above.  Resume usage of the other clock. */
+                 * as described above. Resume usage of the other clock. */
                 portNVIC_SYSTICK_CTRL_REG = portNVIC_SYSTICK_CLK_BIT | portNVIC_SYSTICK_INT_BIT;
 
                 if( ( portNVIC_SYSTICK_CTRL_REG & portNVIC_SYSTICK_COUNT_FLAG_BIT ) != 0 )
                 {
-                    /* The partial tick period already ended.  Be sure the SysTick
+                    /* The partial tick period already ended. Be sure the SysTick
                      * counts it only once. */
                     portNVIC_SYSTICK_CURRENT_VALUE_REG = 0;
                 }
@@ -939,7 +939,7 @@ static void prvTaskExitError( void )
 
     /* A function that implements a task must not exit or attempt to return to
      * its caller as there is nothing to return to. If a task wants to exit it
-     * should instead call vTaskDelete( NULL ). Artificially force an assert()
+     * should instead call vTaskDelete(NULL). Artificially force an assert()
      * to be triggered if configASSERT() is defined, then stop here so
      * application writers can catch the error. */
     configASSERT( portGET_CRITICAL_NESTING_COUNT( portGET_CORE_ID() ) == ~0UL );
@@ -949,7 +949,7 @@ static void prvTaskExitError( void )
     {
         /* This file calls prvTaskExitError() after the scheduler has been
          * started to remove a compiler warning about the function being
-         * defined but never called.  ulDummy is used purely to quieten other
+         * defined but never called. ulDummy is used purely to quieten other
          * warnings about code appearing after this function is called - making
          * ulDummy volatile makes the compiler think the function could return
          * and therefore not output an 'unreachable code' warning for code that
@@ -988,25 +988,21 @@ static void prvTaskExitError( void )
 
             /* Declaration when these variable are defined in code instead of being
              * exported from linker scripts. */
-            extern uint32_t * __privileged_functions_start__;
-            extern uint32_t * __privileged_functions_end__;
             extern uint32_t * __syscalls_flash_start__;
             extern uint32_t * __unprivileged_flash_end__;
             extern uint32_t * __privileged_sram_start__;
             extern uint32_t * __privileged_sram_end__;
         #else /* if defined( __ARMCC_VERSION ) */
             /* Declaration when these variable are exported from linker scripts. */
-            extern uint32_t __privileged_functions_start__[];
-            extern uint32_t __privileged_functions_end__[];
             extern uint32_t __syscalls_flash_start__[];
             extern uint32_t __unprivileged_flash_end__[];
             extern uint32_t __privileged_sram_start__[];
             extern uint32_t __privileged_sram_end__[];
         #endif /* defined( __ARMCC_VERSION ) */
 
-        /* DIVERGENCE: __syscalls_flash_end__ and __unprivileged_flash_start__ are not declared here
-         * any more. The merged region below runs from the first of the two sections to the last
-         * byte of the second, so the boundary between them is never read -- the linker fragment
+        /* __syscalls_flash_end__ and __unprivileged_flash_start__ are not declared here.
+         * The merged region below runs from the first of the two sections to the last
+         * byte of the second, so the boundary between them is never read - the linker fragment
          * asserts that there is no gap at it (section_flash_end.incl). */
 
         /* The only permitted number of regions are 8 or 16. */
@@ -1023,24 +1019,12 @@ static void prvTaskExitError( void )
             /* MAIR0 - Index 1. */
             portMPU_MAIR0_REG |= ( ( portMPU_DEVICE_MEMORY_nGnRE << portMPU_MAIR_ATTR1_POS ) & portMPU_MAIR_ATTR1_MASK );
 
-            /* Setup privileged flash as Read Only so that privileged tasks can
-             * read it but not modify. */
-            portMPU_RNR_REG = portPRIVILEGED_FLASH_REGION;
-            portMPU_RBAR_REG = ( ( ( uint32_t ) __privileged_functions_start__ ) & portMPU_RBAR_ADDRESS_MASK ) |
-                               ( portMPU_REGION_NON_SHAREABLE ) |
-                               ( portMPU_REGION_PRIVILEGED_READ_ONLY );
-            portMPU_RLAR_REG = ( ( ( uint32_t ) __privileged_functions_end__ ) & portMPU_RLAR_ADDRESS_MASK ) |
-                               ( portMPU_RLAR_ATTR_INDEX0 ) |
-                               ( portMPU_RLAR_REGION_ENABLE );
-
-            /* Setup the syscalls flash and the unprivileged flash as Read Only by both privileged
-             * and unprivileged tasks. All tasks can read them but no-one can modify.
+            /* No region for privileged flash, it is left to the privileged background (MPU_CTRL.PRIVDEFENA,
+             * set at the end of this function), which serves privileged reads and fetches from the default map
+             * and denies unprivileged ones because no region covers the address.
              *
-             * DIVERGENCE: one region for both, where upstream uses two. Their settings are
-             * byte-identical, and the linker fragment places the sections adjacently and asserts it
-             * -- see portmacrocommon.h for the full reasoning and for what the freed region does
-             * instead. The region therefore starts at the syscalls section, which the fragment puts
-             * first, and ends at the end of the unprivileged flash. */
+             * Setup the syscalls flash and the unprivileged flash as Read Only by both privileged
+             * and unprivileged tasks. All tasks can read them but no-one can modify. */
             portMPU_RNR_REG = portUNPRIVILEGED_FLASH_REGION;
             portMPU_RBAR_REG = ( ( ( uint32_t ) __syscalls_flash_start__ ) & portMPU_RBAR_ADDRESS_MASK ) |
                                ( portMPU_REGION_NON_SHAREABLE ) |
@@ -1061,20 +1045,6 @@ static void prvTaskExitError( void )
              * argument for it is that the mirror has a second gate behind it. Writes through this
              * bank are Non-secure accesses, and ACCESSCTRL.GPIO_NSMASK0/1 -- which resets to 0,
              * i.e. every GPIO Secure-only -- decides per pin whether they take effect at all.
-             * Measured on hardware (test run mpu_syscall, subtest 9): GPIO_IN reads 0x029f000e
-             * through the secure bank and 0x00000000 through the mirror, so the filter goes by
-             * *bank*, not by the security of the access. The region therefore grants nothing on its
-             * own; what it grants is the ability for privileged setup code to open individual pins
-             * to unprivileged tasks, at a per-pin granularity no MPU region could express. The
-             * usual price of opening a bank to Non-secure code is zero here: there is no Non-secure
-             * firmware (configRUN_FREERTOS_SECURE_ONLY, SAU unconfigured).
-             *
-             * 0x00..0x3f is where the window stops, and that is a choice too: it covers CPUID,
-             * GPIO_IN/HI_IN, and OUT/OUT_SET/OUT_CLR/OUT_XOR/OE/OE_SET with their HI twins -- read a
-             * pin, drive a pin, make a pin an output. OE_CLR and OE_XOR at 0x40..0x4f are left out
-             * because reaching them means a 96-byte region, and that would take the inter-core FIFO
-             * and SPINLOCK_ST at 0x50..0x5f with it. Turning an output back into an input is setup
-             * work, not the low-latency path this exists for.
              *
              * Device memory (attribute 1) and execute never. */
             portMPU_RNR_REG = portUNPRIVILEGED_SIO_NONSEC_REGION;
@@ -1358,11 +1328,10 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
 
-/* DIVERGENCE from upstream: the weak default for the application system call table (see
- * portFIRST_APP_SYSTEM_CALL in portmacrocommon.h). An application that wants application-defined
- * system calls provides a strong definition of the same name; one that does not gets this one, and
- * every entry being zero makes vSystemCallEnter() reject the call -- the same check it already
- * applies to a kernel system call disabled by FreeRTOSConfig.h.
+/* The weak default for the application system call table (see portFIRST_APP_SYSTEM_CALL in 
+ * portmacrocommon.h). An application that wants application-defined system calls provides a strong 
+ * definition of the same name; one that does not gets this one, and every entry being zero makes 
+ * vSystemCallEnter() reject the call.
  *
  * const, hence in flash: the table is a list of jump targets reachable from an unprivileged SVC, so
  * it must not be writable by the tasks that can trigger it. */
@@ -1396,7 +1365,7 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
         ulSystemCallLocation = pulTaskStack[ portOFFSET_TO_PC ];
         pxMpuSettings = xTaskGetMPUSettings( portGET_CURRENT_TCB() );
 
-        /* DIVERGENCE from upstream: pick the table the number belongs to. The assembly SVC handler
+        /* Pick the table the number belongs to. The assembly SVC handler
          * has already checked that the number is below portLAST_APP_SYSTEM_CALL, so the only
          * distinction left is which of the two tables holds the implementation. */
         if( ucSystemCallNumber >= ( uint8_t ) portFIRST_APP_SYSTEM_CALL )
@@ -2281,8 +2250,7 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 #ifdef portCLEAN_UP_TCB_HOOK
 
 /* Weak default for the per-task cleanup hook declared in portmacro.h, so a consumer that does not
- * create restricted tasks links without providing one. pico-gthr overrides it to release the stack
- * it allocated for such a task; see pico-frtos/docs/mpu-port.md. An override need not sit in
+ * create restricted tasks links without providing one. An override need not sit in
  * privileged flash -- privileged code may execute the unprivileged text region. */
 __attribute__( ( weak ) ) void vPortCleanUpTCB( void * const * pvTlsPointers ) /* PRIVILEGED_FUNCTION */
 {
@@ -2302,24 +2270,12 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
 
 #if ( configENABLE_MPU == 1 )
 
-/* DIVERGENCE FROM UPSTREAM (see README.md): reports whether the task's own configurable regions
- * already cover [ ulStackStart, ulStackEnd ] with read/write access.
- *
- * Upstream only knows one such case -- a stack inside the privileged SRAM region -- and skips the
- * separate stack region for it, because ARMv8-M leaves overlapping MPU regions UNPREDICTABLE. The
- * same collision happens whenever a task's stack lies inside a region the task itself was given,
- * and that is the normal case here: FreeRTOS allocates task stacks with pvPortMallocStack(), which
- * without configSTACK_ALLOCATION_FROM_SEPARATE_HEAP is pvPortMalloc() -- the shared libc heap, i.e.
- * exactly the region an unprivileged task needs read/write access to for its std::vector state.
+/* Reports whether the task's own configurable regions already cover [ ulStackStart, ulStackEnd ]
+ * with read/write access.
  *
  * The write permission matters: a stack covered only by a read-only region is not covered at all,
- * and dropping its own region would fault on the first push. Device memory is excluded for the same
- * reason of intent -- a stack there is a configuration error, not something to silently accept.
- *
- * Note the consequence, which is the point of the configSTACK_ALLOCATION_FROM_SEPARATE_HEAP option
- * in the framework: while the stack lives inside a shared region, it is writable by every task that
- * holds that region, so stacks are not isolated from one another. Only a stack outside every shared
- * region gets a region of its own and with it real isolation.
+ * and dropping its own region would fault on the first push. Device memory is excluded -- a stack 
+ * there is a configuration error, not something to silently accept.
  *
  * The masks mirror what the region loop below does to the same values, so the test sees the region
  * as the MPU will: RBAR rounds the base down, RLAR rounds the limit down. */
@@ -2389,7 +2345,7 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
         xMPUSettings->ulMAIR0 |= ( ( portMPU_DEVICE_MEMORY_nGnRE << portMPU_MAIR_ATTR1_POS ) & portMPU_MAIR_ATTR1_MASK );
 
         /* This function is called automatically when the task is created - in
-         * which case the stack region parameters will be valid.  At all other
+         * which case the stack region parameters will be valid. At all other
          * times the stack parameters will not be valid and it is assumed that
          * the stack region has already been configured. */
         if( uxStackDepth > 0 )
@@ -2402,8 +2358,8 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
              * SRAM is already protected using an MPU region and ARMv8-M does
              * not allow overlapping MPU regions.
              *
-             * DIVERGENCE FROM UPSTREAM (see README.md): the same applies when one of the task's own
-             * configurable regions already covers the stack -- see prvStackIsCoveredByTaskRegion()
+             * The same applies when one of the task's own configurable regions 
+             * already covers the stack -- see prvStackIsCoveredByTaskRegion()
              * above for why that is the normal case rather than an exotic one. */
             if( ( ( ulRegionStartAddress >= ( uint32_t ) __privileged_sram_start__ ) &&
                   ( ulRegionEndAddress <= ( uint32_t ) __privileged_sram_end__ ) ) ||
@@ -2502,13 +2458,12 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
     }
 /*-----------------------------------------------------------*/
 
-/* DIVERGENCE from upstream (see README.md): the inverse of the loop above, for the calling task.
+/* The inverse of the loop above, for the calling task.
  *
  * vPortStoreTaskMPUSettings() translates a MemoryRegion_t table into RBAR/RLAR pairs and the table
  * is not kept anywhere afterwards -- the TCB holds only the encoded form. A task that wants to give
  * a *new* task the regions it holds itself therefore has nothing to pass to xTaskCreateRestricted(),
- * and that is what an unprivileged task creating a child needs (pico-frtos/docs/mpu-console.md § 6:
- * a child that does not inherit its parent's regions faults on its first access to any of them).
+ * and that is what an unprivileged task creating a child needs.
  *
  * The round trip is exact rather than approximate. Every field below is written by the loop above
  * from the same masks, and the two address masks are the 32-byte granule the hardware enforces, so
@@ -2581,7 +2536,7 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                                                 uint32_t ulAccessRequested ) /* PRIVILEGED_FUNCTION */
 
     {
-        /* DIVERGENCE: the read-only flash fallback below needs the bounds of the region that
+        /* The read-only flash fallback below needs the bounds of the region that
          * prvSetupMPU() programs into portUNPRIVILEGED_FLASH_REGION. */
         #if defined( __ARMCC_VERSION )
 
@@ -2638,7 +2593,7 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                     }
                 }
 
-                /* DIVERGENCE: read-only access to the unprivileged flash is granted even though it
+                /* Read-only access to the unprivileged flash is granted even though it
                  * is not one of the task's own regions.
                  *
                  * The loop above walks xRegionsSettings[] only, i.e. the regions configured per
@@ -2646,11 +2601,7 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                  * one of them -- portUNPRIVILEGED_FLASH_REGION -- is portMPU_REGION_READ_ONLY, so
                  * the MPU already lets an unprivileged task read every byte of it. Refusing a
                  * pointer into it here is therefore a false negative: the caller can memcpy the
-                 * same bytes into a buffer of its own and pass that instead, which is exactly what
-                 * a caller passing a string literal is forced to do today. It buys no isolation,
-                 * only a copy -- and one that is easy to forget, because whether a const argument
-                 * reaches the boundary as the caller's pointer or as a copy can depend on the
-                 * workload (stdio hands large fwrite() payloads straight through to write()).
+                 * same bytes into a buffer of its own and pass that instead.
                  *
                  * Three limits are deliberate:
                  *  - Read only. A write request fails portIS_AUTHORIZED against a read-only
@@ -2727,7 +2678,7 @@ BaseType_t xPortIsInsideInterrupt( void )
             /* The following assertion will fail if a service routine (ISR) for
              * an interrupt that has been assigned a priority above
              * configMAX_SYSCALL_INTERRUPT_PRIORITY calls an ISR safe FreeRTOS API
-             * function.  ISR safe FreeRTOS API functions must *only* be called
+             * function. ISR safe FreeRTOS API functions must *only* be called
              * from interrupts that have been assigned a priority at or below
              * configMAX_SYSCALL_INTERRUPT_PRIORITY.
              *
@@ -2736,10 +2687,10 @@ BaseType_t xPortIsInsideInterrupt( void )
              * be set to a value equal to or numerically *higher* than
              * configMAX_SYSCALL_INTERRUPT_PRIORITY.
              *
-             * Interrupts that  use the FreeRTOS API must not be left at their
-             * default priority of  zero as that is the highest possible priority,
+             * Interrupts that use the FreeRTOS API must not be left at their
+             * default priority of zero as that is the highest possible priority,
              * which is guaranteed to be above configMAX_SYSCALL_INTERRUPT_PRIORITY,
-             * and  therefore also guaranteed to be invalid.
+             * and therefore also guaranteed to be invalid.
              *
              * FreeRTOS maintains separate thread and ISR API functions to ensure
              * interrupt entry is as fast and simple as possible.
@@ -2750,17 +2701,17 @@ BaseType_t xPortIsInsideInterrupt( void )
             configASSERT( ucCurrentPriority >= ucMaxSysCallPriority );
         }
 
-        /* Priority grouping:  The interrupt controller (NVIC) allows the bits
+        /* Priority grouping: The interrupt controller (NVIC) allows the bits
          * that define each interrupt's priority to be split between bits that
          * define the interrupt's pre-emption priority bits and bits that define
-         * the interrupt's sub-priority.  For simplicity all bits must be defined
-         * to be pre-emption priority bits.  The following assertion will fail if
+         * the interrupt's sub-priority. For simplicity all bits must be defined
+         * to be pre-emption priority bits. The following assertion will fail if
          * this is not the case (if some bits represent a sub-priority).
          *
          * If the application only uses CMSIS libraries for interrupt
          * configuration then the correct setting can be achieved on all Cortex-M
          * devices by calling NVIC_SetPriorityGrouping( 0 ); before starting the
-         * scheduler.  Note however that some vendor specific peripheral libraries
+         * scheduler. Note however that some vendor specific peripheral libraries
          * assume a non-zero priority group setting, in which cases using a value
          * of zero will result in unpredictable behaviour. */
         configASSERT( ( portAIRCR_REG & portPRIORITY_GROUP_MASK ) <= ulMaxPRIGROUPValue );
