@@ -2320,6 +2320,11 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
     }
 /*-----------------------------------------------------------*/
 
+/* Never reset and never reused; see xMPU_SETTINGS in portmacrocommon.h for why a wrapping counter
+ * would be the one failure mode that matters. At one task per millisecond -- far beyond anything
+ * this port sees -- wrapping would take seven weeks of continuous task creation. */
+    PRIVILEGED_DATA static uint32_t ulNextTaskSerial = 0;
+
     void vPortStoreTaskMPUSettings( xMPU_SETTINGS * xMPUSettings,
                                     const struct xMEMORY_REGION * const xRegions,
                                     StackType_t * pxBottomOfStack,
@@ -2350,6 +2355,25 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
          * the stack region has already been configured. */
         if( uxStackDepth > 0 )
         {
+            /* The creation call, and the only one: stamp the task's lineage here. We run in the
+             * creating task's context -- prvInitialiseNewTask() calls us synchronously -- so the
+             * current TCB is the parent by definition. Before the scheduler has run there is no
+             * current TCB and the parent serial stays 0. The counter is atomic rather than guarded
+             * by a critical section because that is all it needs: two cores may create tasks at the
+             * same time, and the only requirement is that no two tasks get the same number. */
+            xMPUSettings->ulTaskSerial = __atomic_add_fetch( &ulNextTaskSerial, 1UL, __ATOMIC_RELAXED );
+
+            if( xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED )
+            {
+                const xMPU_SETTINGS * pxParentSettings = xTaskGetMPUSettings( NULL );
+
+                xMPUSettings->ulParentSerial = ( pxParentSettings != NULL ) ? pxParentSettings->ulTaskSerial : 0UL;
+            }
+            else
+            {
+                xMPUSettings->ulParentSerial = 0UL;
+            }
+
             ulRegionStartAddress = ( uint32_t ) pxBottomOfStack;
             ulRegionEndAddress = ( uint32_t ) pxBottomOfStack + ( uxStackDepth * ( configSTACK_DEPTH_TYPE ) sizeof( StackType_t ) ) - 1;
 

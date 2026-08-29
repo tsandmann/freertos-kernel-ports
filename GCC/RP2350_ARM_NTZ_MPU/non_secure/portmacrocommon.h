@@ -335,6 +335,18 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
         uint32_t ulContext[ MAX_CONTEXT_SIZE + portDCP_CONTEXT_SIZE ];
         uint32_t ulTaskFlags;
 
+/* Task lineage, for a privileged caller that has to answer "did this task create that one" without
+ * reading the answer out of memory the asking task can write. Two serials rather than two task
+ * handles, and that is the whole point: a handle is reused once its task is gone, so a child that
+ * outlives its parent would eventually name an unrelated task as its creator -- and the ownership
+ * test built on it would hand that task the right to delete the child. Serials come from a counter
+ * that only ever counts up, so a dead creator's number is never issued again and the test simply
+ * stops matching. Both are set once, in vPortStoreTaskMPUSettings()'s creation call, and no API
+ * writes them afterwards; xMPU_SETTINGS lives in the TCB, which is privileged memory. Zero means
+ * "none": the parent of a task created before the scheduler ran. */
+        uint32_t ulTaskSerial;
+        uint32_t ulParentSerial;
+
         #if ( configUSE_MPU_WRAPPERS_V1 == 0 )
             xSYSTEM_CALL_STACK_INFO xSystemCallStackInfo;
             #if ( configENABLE_ACCESS_CONTROL_LIST == 1 )
