@@ -1340,6 +1340,23 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
         0
     };
 
+/**
+ * @brief Extra words to waste at the top of every system call stack, for margin measurement.
+ *
+ * Diagnostic only, and 0 unless something sets it. There is no way to read a task's system call
+ * stack high-water mark from unprivileged code (the paint/unused-words pair is privileged and is
+ * not in the system call table), and a static depth analysis of the deepest handler cannot resolve
+ * indirect calls. This turns the question round: waste N words on entry and run the system
+ * normally. If nothing faults, every system call path that was actually taken has at least N words
+ * of headroom -- a lower bound on the margin over all of them, rather than a point value for one.
+ *
+ * An overrun is unambiguous: PSPLIM still sits at the base of the buffer, so the handler takes a
+ * UsageFault with CFSR.STKOF instead of corrupting anything. The padding is clamped below so the
+ * *kernel's* frame copy below can never be the thing that crosses the limit -- that would fault in
+ * handler mode, which is a hard fault rather than a readable report.
+ */
+    PRIVILEGED_DATA volatile uint32_t ulSystemCallStackPadWords = 0;
+
     void vSystemCallEnter( uint32_t * pulTaskStack,
                            uint32_t ulLR,
                            uint8_t ucSystemCallNumber ) /* PRIVILEGED_FUNCTION */
@@ -1423,6 +1440,22 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
                 ulHardwareSavedExceptionFrameSize = 8;
             }
             #endif /* configENABLE_FPU || configENABLE_MVE */
+
+            /* Diagnostic padding, see ulSystemCallStackPadWords above. Clamped so that the frame
+             * copy below always fits: an overrun must be the handler's, taken in thread mode with
+             * PSPLIM reporting it, never the kernel's in handler mode. */
+            if( ulSystemCallStackPadWords > 0UL )
+            {
+                uint32_t ulPad = ulSystemCallStackPadWords;
+                const uint32_t ulMaxPad = ( uint32_t ) configSYSTEM_CALL_STACK_SIZE - ulHardwareSavedExceptionFrameSize;
+
+                if( ulPad > ulMaxPad )
+                {
+                    ulPad = ulMaxPad;
+                }
+
+                pulSystemCallStack = pulSystemCallStack - ulPad;
+            }
 
             /* Make space on the system call stack for the stack frame. */
             pulSystemCallStack = pulSystemCallStack - ulHardwareSavedExceptionFrameSize;
