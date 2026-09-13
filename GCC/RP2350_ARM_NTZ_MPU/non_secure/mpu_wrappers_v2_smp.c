@@ -52,6 +52,11 @@
  * MPU_StoreTaskHandleAtIndex(), MPU_GetTaskHandleAtIndex(), IS_EXTERNAL_INDEX_VALID() and
  * CONVERT_TO_EXTERNAL_INDEX() still exist with these semantics, and re-diff the bodies below
  * against their upstream models. Base version: FreeRTOS-Kernel V11.3.0.
+ *
+ * Since V11.3.1 the same applies to MPU_xTimerDelete(), MPU_GetTimerHandleAtIndex() and
+ * xKernelObjectPool[].xInternalObjectHandle, which the timer-delete replacement and the pool
+ * statistics at the end of this file rely on. Once upstream frees the slot only after the daemon
+ * has run the delete, the replacement and its rename go.
  */
 
 /* PORT_MPU_WRAPPERS_V2_SOURCE is the absolute path to the kernel's own mpu_wrappers_v2.c, handed
@@ -100,6 +105,10 @@
 #define MPU_uxTaskGetStackHighWaterMarkImpl     MPU_uxTaskGetStackHighWaterMarkStrict_
 #define MPU_uxTaskGetStackHighWaterMark2Impl    MPU_uxTaskGetStackHighWaterMark2Strict_
 
+/* And once more for a correctness fix: upstream's MPU_xTimerDelete() frees the pool slot before the
+ * timer daemon has run the delete, see the replacement below. */
+#define MPU_xTimerDelete                        MPU_xTimerDeleteEager_
+
 #include portSMP_STRINGIFY( PORT_MPU_WRAPPERS_V2_SOURCE )
 
 #undef MPU_xTaskCreate
@@ -107,6 +116,7 @@
 #undef MPU_pcTaskGetName
 #undef MPU_uxTaskGetStackHighWaterMarkImpl
 #undef MPU_uxTaskGetStackHighWaterMark2Impl
+#undef MPU_xTimerDelete
 
 /* Set portFORCE_TASK_PRIVILEGE to 0 in FreeRTOSConfig.h only if omitting portPRIVILEGE_BIT in a plain
  * xTaskCreate() should mean "unprivileged". */
@@ -641,6 +651,158 @@
         }
 
     #endif /* ( configNUMBER_OF_CORES > 1 ) && ( configUSE_CORE_AFFINITY == 1 ) */
+/*-----------------------------------------------------------*/
+
+/* Deferred-free replacement for upstream's MPU_xTimerDelete() (new in V11.3.1).
+ *
+ * Upstream frees the pool slot as soon as tmrCOMMAND_DELETE is queued. The timer daemon, however,
+ * processes expired timers before it drains its queue (prvTimerTask(): prvProcessTimerOrBlockTask()
+ * ahead of prvProcessReceivedCommands()), and on SMP it may be doing so on the other core at that
+ * very moment. A timer that expires in between reaches MPU_TimerCallback(), which looks its internal
+ * handle up in xKernelObjectPool, no longer finds it and fails configASSERT( lIndex != -1 ) -- or,
+ * without assertions, calls through xKernelObjectPool[ -1 ]. Before V11.3.1 the slot was never freed,
+ * which leaked it but had no window. The pico-sdk's async_context_freertos_deinit() is the exposed
+ * caller: it deletes a timer that is usually armed, without stopping it first.
+ *
+ * The replacement queues the delete exactly as upstream does and then a pended function call that
+ * frees the slot. The daemon's queue is FIFO, so the free runs after the delete, in the daemon's own
+ * context, and nothing can expire in between any more. If that second command does not fit into the
+ * queue within xTicksToWait, the slot is freed right away as upstream does: a slot left occupied
+ * would keep the deleted timer's handle and callback, and a new timer allocated at the same address
+ * would then be dispatched to the stale callback -- a worse failure than the narrow window. */
+    #if ( ( configUSE_TIMERS == 1 ) && ( INCLUDE_xTimerPendFunctionCall == 1 ) )
+
+        static void prvPortFreeTimerIndex( void * pvUnused,
+                                           uint32_t ulInternalIndex ) PRIVILEGED_FUNCTION;
+
+        static void prvPortFreeTimerIndex( void * pvUnused,
+                                           uint32_t ulInternalIndex ) /* PRIVILEGED_FUNCTION */
+        {
+            ( void ) pvUnused;
+
+            MPU_SetIndexFreeInKernelObjectPool( ( int32_t ) ulInternalIndex );
+        }
+
+/*-----------------------------------------------------------*/
+
+        BaseType_t MPU_xTimerDelete( TimerHandle_t xTimer,
+                                     TickType_t xTicksToWait ) PRIVILEGED_FUNCTION;
+
+        BaseType_t MPU_xTimerDelete( TimerHandle_t xTimer,
+                                     TickType_t xTicksToWait ) /* PRIVILEGED_FUNCTION */
+        {
+            BaseType_t xReturn = pdFALSE;
+            TimerHandle_t xInternalTimerHandle = NULL;
+            int32_t lIndex;
+
+            lIndex = ( int32_t ) xTimer;
+
+            if( IS_EXTERNAL_INDEX_VALID( lIndex ) != pdFALSE )
+            {
+                xInternalTimerHandle = MPU_GetTimerHandleAtIndex( CONVERT_TO_INTERNAL_INDEX( lIndex ) );
+
+                if( xInternalTimerHandle != NULL )
+                {
+                    xReturn = xTimerGenericCommandFromTask( xInternalTimerHandle,
+                                                            tmrCOMMAND_DELETE,
+                                                            0U,   /* xOptionalValue */
+                                                            NULL, /* pxHigherPriorityTaskWoken */
+                                                            xTicksToWait );
+
+                    if( xReturn != pdFALSE )
+                    {
+                        if( xTimerPendFunctionCall( prvPortFreeTimerIndex, NULL,
+                                                    ( uint32_t ) CONVERT_TO_INTERNAL_INDEX( lIndex ),
+                                                    xTicksToWait ) == pdFALSE )
+                        {
+                            MPU_SetIndexFreeInKernelObjectPool( CONVERT_TO_INTERNAL_INDEX( lIndex ) );
+                        }
+                    }
+                }
+            }
+
+            return xReturn;
+        }
+
+    #endif /* ( configUSE_TIMERS == 1 ) && ( INCLUDE_xTimerPendFunctionCall == 1 ) */
+/*-----------------------------------------------------------*/
+
+/* Kernel object pool statistics, see portKERNEL_OBJECT_POOL_STATS in portmacro.h.
+ *
+ * A slot is only ever taken in MPU_GetFreeIndexInKernelObjectPool(), which is static to the upstream
+ * file and cannot be renamed apart from its call sites, so the count cannot sit where the slot is
+ * taken. It sits in the kernel's creation trace hooks instead: every MPU_<API>Create() wrapper takes
+ * its slot before it calls into the kernel, so the scan below already sees the new object. Kernel
+ * objects created without a wrapper fire the hooks too and merely cause a redundant scan. */
+    #if ( portKERNEL_OBJECT_POOL_STATS == 1 )
+
+        PRIVILEGED_DATA static UBaseType_t uxKernelObjectPoolPeak = 0;
+
+        static UBaseType_t prvPortCountKernelObjects( void ) PRIVILEGED_FUNCTION;
+
+        static UBaseType_t prvPortCountKernelObjects( void ) /* PRIVILEGED_FUNCTION */
+        {
+            UBaseType_t uxUsed = 0;
+            int32_t i;
+
+            for( i = 0; i < configPROTECTED_KERNEL_OBJECT_POOL_SIZE; i++ )
+            {
+                if( xKernelObjectPool[ i ].xInternalObjectHandle != NULL )
+                {
+                    uxUsed++;
+                }
+            }
+
+            return uxUsed;
+        }
+
+/*-----------------------------------------------------------*/
+
+/* Returns the current count and raises the peak to it. The critical section keeps two cores from
+ * losing each other's update of the peak; the scan is 128 loads. */
+        static UBaseType_t prvPortSampleKernelObjectPool( void ) PRIVILEGED_FUNCTION;
+
+        static UBaseType_t prvPortSampleKernelObjectPool( void ) /* PRIVILEGED_FUNCTION */
+        {
+            UBaseType_t uxUsed;
+
+            taskENTER_CRITICAL();
+            {
+                uxUsed = prvPortCountKernelObjects();
+
+                if( uxUsed > uxKernelObjectPoolPeak )
+                {
+                    uxKernelObjectPoolPeak = uxUsed;
+                }
+            }
+            taskEXIT_CRITICAL();
+
+            return uxUsed;
+        }
+
+/*-----------------------------------------------------------*/
+
+        void vPortKernelObjectPoolSample( void ) PRIVILEGED_FUNCTION;
+
+        void vPortKernelObjectPoolSample( void ) /* PRIVILEGED_FUNCTION */
+        {
+            ( void ) prvPortSampleKernelObjectPool();
+        }
+
+/*-----------------------------------------------------------*/
+
+/* See mpu_wrappers_smp.h. Sampling here as well covers the slots that MPU_vPortRegisterKernelTasks()
+ * takes without going through a creation hook. */
+        void MPU_vPortGetKernelObjectPoolStats( UBaseType_t * puxUsed,
+                                                UBaseType_t * puxPeak ) /* PRIVILEGED_FUNCTION */
+        {
+            UBaseType_t uxUsed = prvPortSampleKernelObjectPool();
+
+            *puxUsed = uxUsed;
+            *puxPeak = uxKernelObjectPoolPeak;
+        }
+
+    #endif /* portKERNEL_OBJECT_POOL_STATS */
 /*-----------------------------------------------------------*/
 
 #endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */

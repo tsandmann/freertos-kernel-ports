@@ -319,6 +319,55 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
 
 /*-----------------------------------------------------------*/
 
+/* Kernel object pool statistics, MPU port only.
+ *
+ * Under wrappers v2 every task, queue, semaphore, timer, event group and stream buffer created through
+ * an MPU_<API>() wrapper occupies one of configPROTECTED_KERNEL_OBJECT_POOL_SIZE slots, and creation
+ * fails with NULL once they are gone. With portKERNEL_OBJECT_POOL_STATS set to 1 the creation trace
+ * hooks sample the pool, and MPU_vPortGetKernelObjectPoolStats() (mpu_wrappers_smp.h) reports the
+ * current count and the peak since boot -- the figure a pool size is chosen by.
+ *
+ * Set it in FreeRTOSConfig.h; it defaults to 0 when not set there. The cost is one scan of the pool
+ * per kernel object created, inside a critical section.
+ *
+ * The hooks are defined here because portable.h pulls portmacro.h in before FreeRTOS.h supplies
+ * its empty defaults. A hook the application's FreeRTOSConfig.h already defines is left as it is,
+ * and objects of that kind then raise the peak only at the next sample. */
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+    #ifndef portKERNEL_OBJECT_POOL_STATS
+        #define portKERNEL_OBJECT_POOL_STATS    0
+    #endif
+
+    #if ( portKERNEL_OBJECT_POOL_STATS == 1 )
+
+        /* No PRIVILEGED_FUNCTION here, for the reason given at vPortCleanUpTCB() above. */
+        void vPortKernelObjectPoolSample( void );
+
+        /* traceQUEUE_CREATE covers mutexes, semaphores and queue sets as well: all of them are
+         * initialised through prvInitialiseNewQueue(). */
+        #ifndef traceTASK_CREATE
+            #define traceTASK_CREATE( pxNewTCB )                                   vPortKernelObjectPoolSample()
+        #endif
+        #ifndef traceQUEUE_CREATE
+            #define traceQUEUE_CREATE( pxNewQueue )                                vPortKernelObjectPoolSample()
+        #endif
+        #ifndef traceTIMER_CREATE
+            #define traceTIMER_CREATE( pxNewTimer )                                vPortKernelObjectPoolSample()
+        #endif
+        #ifndef traceEVENT_GROUP_CREATE
+            #define traceEVENT_GROUP_CREATE( xEventGroup )                         vPortKernelObjectPoolSample()
+        #endif
+        #ifndef traceSTREAM_BUFFER_CREATE
+            #define traceSTREAM_BUFFER_CREATE( pxStreamBuffer, xStreamBufferType )    vPortKernelObjectPoolSample()
+        #endif
+
+    #endif /* portKERNEL_OBJECT_POOL_STATS */
+
+#endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
+
+/*-----------------------------------------------------------*/
+
 /* MPU wrappers for the SMP task API.
  *
  * mpu_wrappers.h redirects every public kernel API name to its MPU_<API> counterpart, but it was
