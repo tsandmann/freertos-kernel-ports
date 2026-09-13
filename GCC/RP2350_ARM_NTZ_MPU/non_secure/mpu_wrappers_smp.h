@@ -65,6 +65,24 @@
  */
     TaskHandle_t MPU_xPortResolveTaskHandle( TaskHandle_t xTask ) PRIVILEGED_FUNCTION;
 
+    #if ( portKERNEL_OBJECT_POOL_STATS == 1 )
+
+/**
+ * @brief Reports how many of the configPROTECTED_KERNEL_OBJECT_POOL_SIZE kernel object pool slots
+ * are in use.
+ *
+ * Only built with portKERNEL_OBJECT_POOL_STATS set to 1 (portmacro.h). The call samples the pool
+ * itself, so *puxPeak is never below *puxUsed.
+ *
+ * @param puxUsed Receives the number of occupied slots now.
+ * @param puxPeak Receives the largest number of occupied slots seen since boot. It is sampled when
+ *                a kernel object is created and on every call to this function.
+ */
+        void MPU_vPortGetKernelObjectPoolStats( UBaseType_t * puxUsed,
+                                                UBaseType_t * puxPeak ) PRIVILEGED_FUNCTION;
+
+    #endif /* portKERNEL_OBJECT_POOL_STATS */
+
 #else /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 
 /* No kernel object pool without wrappers v2, so there is nothing to register: task handles are

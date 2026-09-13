@@ -107,6 +107,22 @@ What differs from the sibling port:
    bit, and it is the only entry point taking a MemoryRegion_t table, so unprivileged tasks go
    through it and do not need this switch turned off. Set the macro to 0 only if omitting the bit in
    a plain `xTaskCreate()` should mean "unprivileged"; every SDK task above then loses privilege too.
+ * `mpu_wrappers_v2_smp.c`: a replacement for `MPU_xTimerDelete()`, which FreeRTOS V11.3.1 added.
+   Upstream frees the timer's pool slot as soon as the delete command is queued. The timer daemon,
+   though, handles expired timers before it drains its queue, so a timer that expires in between
+   reaches `MPU_TimerCallback()` with a handle the pool no longer holds: `configASSERT( lIndex != -1 )`,
+   or a call through `xKernelObjectPool[ -1 ]` without assertions. The pico-sdk's
+   `async_context_freertos_deinit()` deletes an armed timer without stopping it and is exposed to this.
+   The replacement queues a pended function call behind the delete that frees the slot in the daemon.
+   If that call does not fit into the queue, it falls back to upstream's immediate free.
+ * `portmacro.h` / `mpu_wrappers_v2_smp.c` / `mpu_wrappers_smp.h`: **kernel object pool statistics**,
+   off unless `FreeRTOSConfig.h` sets `portKERNEL_OBJECT_POOL_STATS` to 1. The creation trace hooks (`traceTASK_CREATE`,
+   `traceQUEUE_CREATE`, `traceTIMER_CREATE`, `traceEVENT_GROUP_CREATE`, `traceSTREAM_BUFFER_CREATE`)
+   sample `xKernelObjectPool`. `MPU_vPortGetKernelObjectPoolStats()` reports the slots in use and the
+   peak since boot, which is the figure `configPROTECTED_KERNEL_OBJECT_POOL_SIZE` is chosen by. The
+   count cannot sit where a slot is taken: `MPU_GetFreeIndexInKernelObjectPool()` is `static` upstream
+   and cannot be renamed apart from its call sites. A hook the application's config already defines
+   is left alone.
  * `portmacro.h`: redirects the four SMP task API names to their `MPU_` counterparts -- what
    `mpu_wrappers.h` does for every other API and omits for these.
  * `library.cmake`: compiles `mpu_wrappers_v2_asm.c` and, **instead of**

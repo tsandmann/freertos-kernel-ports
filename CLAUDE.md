@@ -4,7 +4,8 @@
 
 A **fork of FreeRTOS' Community-Supported-Ports** repo.
 Upstream is `FreeRTOS/FreeRTOS-Kernel-Community-Supported-Ports`; the `main` branch tracks it
-unmodified, `rp2350_ntz` is the branch the consumer pins.
+unmodified, `rp2350_ntz` carries the fixes to the plain port listed below, and the MPU variant plus the
+later port fixes are stacked on top of it (§ "Commit order"). The consumer pins a commit, not a branch.
 
 It is a **collection of vendored port sources, not a buildable project** — there is no top-level
 build, no test suite, and no CI (`.github/` holds only policy documents). Every directory is
@@ -15,7 +16,7 @@ Ports present: `GCC/{RP2350_ARM_NTZ, RP2350_RISC-V, RISC-V, RISC-V_XUANTIE_C908,
 RISC-V_RV32_SMP_QEMU_VIRT, CORTEX_A9_Zynq7000, CORTEX_A53_64-bit_UltraScale_MPSoC, TriCore_38xa,
 MSP430FR5969}`, `CCRH/RH850_F1KM_S4`, `CCS/C2000_C28x`, `Z88DK/Z180`, `RISC-V_RV32_MPU`.
 
-**Only `GCC/RP2350_ARM_NTZ` is modified.** Everything else is dead weight
+**Only `GCC/RP2350_ARM_NTZ` and its MPU twin `GCC/RP2350_ARM_NTZ_MPU` are modified.** Everything else is dead weight
 carried along with upstream — do not touch it, and do not "fix" it while working on the RP2350 port.
 
 ## Local modifications (the reason this fork exists)
@@ -147,13 +148,13 @@ The MPU code path itself was already present in the fork's ancestor -- it comes 
 region budget. The port's own `README.md` carries the short list.
 
 Two files in it have no upstream counterpart at all: `non_secure/mpu_wrappers_v2_smp.c` and
-`non_secure/mpu_wrappers_smp.h`. FreeRTOS V11.3.0 added the SMP task API without extending the MPU
-wrapper layer -- `mpu_wrappers.h` and `mpu_wrappers_v2.c` do not contain a single occurrence of
+`non_secure/mpu_wrappers_smp.h`. FreeRTOS' SMP task API still comes without an MPU wrapper layer as of
+V11.3.1 -- `mpu_wrappers.h` and `mpu_wrappers_v2.c` do not contain a single occurrence of
 `configNUMBER_OF_CORES`, so `xTaskCreateAffinitySet()` and friends bypass the kernel object pool and
 every handle-returning wrapper then yields NULL for such a task. `mpu_wrappers_v2_smp.c` `#include`s
 the upstream `mpu_wrappers_v2.c` (whose pool helpers are `static`) and appends the missing wrappers;
 `library.cmake` compiles it **instead of** the upstream file. That keeps
-`third_party/FreeRTOS-Kernel` bit-identical to its V11.3.0 tag -- it is a submodule on upstream
+`third_party/FreeRTOS-Kernel` bit-identical to its V11.3.1 tag -- it is a submodule on upstream
 FreeRTOS and cannot carry local commits. The full analysis is in that file's header comment and in
 `pico-frtos/docs/mpu-port.md` (section "Die SMP-Lücke in den v2-Wrappern"); it also names the gap
 still open for Stufe B (`xTaskCreateRestricted*AffinitySet`).
@@ -167,6 +168,27 @@ affected -- it neither checks nor forces the bit and is the only entry point tak
 table, so unprivileged tasks go through it and the switch can stay on. Turn it off only if omitting
 the bit in a plain `xTaskCreate()` should mean "unprivileged", which costs every SDK task its
 privilege as well.
+
+### Commit order
+
+The fork is a stack, and a rebase onto a newer upstream re-applies it in this order:
+
+1. `rp2350_ntz` — the seven fixes above, plain port only.
+2. The MPU variant: the `GCC/RP2350_ARM_NTZ_MPU` directory as a fork of the plain port, then the SMP
+   wrappers, the application system calls, the region layout and the task lineage, each a commit of its
+   own.
+3. **"Add privilege checks for SVC handlers in RP2350 ports"** — the SVC gate from upstream PR #1475
+   (V11.3.1): `vPortSVCHandler_C()` only honours `portSVC_START_SCHEDULER` and the other
+   privileged-only SVCs from a PC inside `__privileged_functions_start__`/`_end__`. It touches both
+   ports; in the plain one `configENABLE_MPU == 0` makes it a no-op, and it is carried there only to
+   keep the two trees diffable. Needs the MPU linker symbols, so it goes after step 2.
+4. **"RP2350 MPU: timer delete deferred-free fix and pool statistics"** — `mpu_wrappers_v2_smp.c`
+   replaces V11.3.1's `MPU_xTimerDelete()`, which frees the pool slot before the timer daemon has
+   processed the delete (an expired timer's callback then finds no slot), and adds the opt-in
+   `portKERNEL_OBJECT_POOL_STATS`. Depends on the V11.3.1 kernel: the replaced function only exists
+   there.
+
+Fork tags are `<kernel version>_<fork revision>`; the kernel-pin move to V11.3.1 restarts the suffix.
 
 ## GCC/RP2350_ARM_NTZ architecture
 
