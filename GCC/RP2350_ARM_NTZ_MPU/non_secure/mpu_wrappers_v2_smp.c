@@ -109,6 +109,12 @@
  * timer daemon has run the delete, see the replacement below. */
 #define MPU_xTimerDelete                        MPU_xTimerDeleteEager_
 
+/* And for the buffer check: the upstream wrappers alone use the variant that also accepts the calling
+ * task's own system call stack during an application system call, see
+ * xPortIsAuthorizedToAccessBufferFromWrapper() in port.c. Every other caller keeps the strict
+ * upstream check under its upstream name. */
+#define xPortIsAuthorizedToAccessBuffer         xPortIsAuthorizedToAccessBufferFromWrapper
+
 #include portSMP_STRINGIFY( PORT_MPU_WRAPPERS_V2_SOURCE )
 
 #undef MPU_xTaskCreate
@@ -117,6 +123,7 @@
 #undef MPU_uxTaskGetStackHighWaterMarkImpl
 #undef MPU_uxTaskGetStackHighWaterMark2Impl
 #undef MPU_xTimerDelete
+#undef xPortIsAuthorizedToAccessBuffer
 
 /* Set portFORCE_TASK_PRIVILEGE to 0 in FreeRTOSConfig.h only if omitting portPRIVILEGE_BIT in a plain
  * xTaskCreate() should mean "unprivileged". */

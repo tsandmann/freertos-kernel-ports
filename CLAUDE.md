@@ -8,9 +8,8 @@ unmodified, `rp2350_ntz` carries the fixes to the plain port listed below, and t
 later port fixes are stacked on top of it (§ "Commit order"). The consumer pins a commit, not a branch.
 
 It is a **collection of vendored port sources, not a buildable project** — there is no top-level
-build, no test suite, and no CI (`.github/` holds only policy documents). Every directory is
-individually licensed (`LICENSE.md` per port; the root `LICENSE.md` is only a default for
-contributions after 2025-11-04).
+build, no test suite, and no CI. Every directory is individually licensed (`LICENSE.md` per port; the
+root `LICENSE.md` is only a default for contributions after 2025-11-04).
 
 Ports present: `GCC/{RP2350_ARM_NTZ, RP2350_RISC-V, RISC-V, RISC-V_XUANTIE_C908,
 RISC-V_RV32_SMP_QEMU_VIRT, CORTEX_A9_Zynq7000, CORTEX_A53_64-bit_UltraScale_MPSoC, TriCore_38xa,
@@ -142,10 +141,7 @@ Seven fixes on top of upstream, all in `GCC/RP2350_ARM_NTZ/non_secure/` (plus a 
 every future upstream merge has to be carried into both directories.
 
 The MPU code path itself was already present in the fork's ancestor -- it comes from upstream's
-`ARM_CM33_NTZ` port -- but unwired and single-core. What the variant changes, and why, is in
-`pico-frtos/docs/mpu-port.md` together with the linker-fragment layout, the two LTO traps
-(`-Wl,-u,` for the assembly-only syscall symbols, `.ltorg` for the MPU register loads) and the
-region budget. The port's own `README.md` carries the short list.
+`ARM_CM33_NTZ` port -- but unwired and single-core.
 
 Two files in it have no upstream counterpart at all: `non_secure/mpu_wrappers_v2_smp.c` and
 `non_secure/mpu_wrappers_smp.h`. FreeRTOS' SMP task API still comes without an MPU wrapper layer as of
@@ -187,6 +183,15 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
    processed the delete (an expired timer's callback then finds no slot), and adds the opt-in
    `portKERNEL_OBJECT_POOL_STATS`. Depends on the V11.3.1 kernel: the replaced function only exists
    there.
+5. **Buffer check for the wrappers during an application system call** — `port.c` gains
+   `xPortIsAuthorizedToAccessBufferFromWrapper()` and the task flag `portTASK_IN_APP_SYSTEM_CALL_FLAG`;
+   `mpu_wrappers_v2_smp.c` renames `xPortIsAuthorizedToAccessBuffer` to it while the upstream wrappers
+   are compiled, so only the `MPU_<API>Impl` functions use it. It additionally accepts the calling
+   task's own system call stack, and only during an application system call. Needed once the TCB --
+   and with it the system call stack -- lives in privileged memory: framework code running inside an
+   application system call calls kernel APIs whose parameter blocks sit on that stack, and the strict
+   check refused them (`xTaskNotifyWait()` returned `pdFAIL` without blocking). The upstream name keeps
+   upstream semantics for every other caller.
 
 Fork tags are `<kernel version>_<fork revision>`; the kernel-pin move to V11.3.1 restarts the suffix.
 

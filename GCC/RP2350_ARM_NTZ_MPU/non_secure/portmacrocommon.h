@@ -314,6 +314,9 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
 /* Flags used for xMPU_SETTINGS.ulTaskFlags member. */
     #define portSTACK_FRAME_HAS_PADDING_FLAG    ( 1UL << 0UL )
     #define portTASK_IS_PRIVILEGED_FLAG         ( 1UL << 1UL )
+/* RP2350 fork: set from entry to exit of an application system call (portFIRST_APP_SYSTEM_CALL and
+ * up), clear during a kernel one. What xPortIsAuthorizedToAccessBufferFromWrapper() decides by. */
+    #define portTASK_IN_APP_SYSTEM_CALL_FLAG    ( 1UL << 2UL )
 
 /* Size of an Access Control List (ACL) entry in bits. */
     #define portACL_ENTRY_SIZE_BITS             ( 32U )

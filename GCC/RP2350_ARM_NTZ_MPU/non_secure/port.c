@@ -1529,6 +1529,17 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
              * the system call. */
             pxMpuSettings->xSystemCallStackInfo.pulTaskStack = pulTaskStack + ulHardwareSavedExceptionFrameSize;
 
+            /* RP2350 fork: remember whether this is an application system call, for
+             * xPortIsAuthorizedToAccessBufferFromWrapper(). Cleared again on exit. */
+            if( ucSystemCallNumber >= ( uint8_t ) portFIRST_APP_SYSTEM_CALL )
+            {
+                pxMpuSettings->ulTaskFlags |= portTASK_IN_APP_SYSTEM_CALL_FLAG;
+            }
+            else
+            {
+                pxMpuSettings->ulTaskFlags &= ( ~portTASK_IN_APP_SYSTEM_CALL_FLAG );
+            }
+
             /* Record if the hardware used padding to force the stack pointer
              * to be double word aligned. */
             if( ( pulTaskStack[ portOFFSET_TO_PSR ] & portPSR_STACK_PADDING_MASK ) == portPSR_STACK_PADDING_MASK )
@@ -1675,6 +1686,7 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
             /* This is not NULL only for the duration of the system call. */
             pxMpuSettings->xSystemCallStackInfo.pulTaskStack = NULL;
+            pxMpuSettings->ulTaskFlags &= ( ~portTASK_IN_APP_SYSTEM_CALL_FLAG );
 
             /* Drop the privilege before returning to the thread mode. */
             __asm volatile (
@@ -2713,6 +2725,59 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                     portIS_ADDRESS_WITHIN_RANGE( ulBufferEndAddress,
                                                  ( uint32_t ) __syscalls_flash_start__,
                                                  ( uint32_t ) __unprivileged_flash_end__ ) )
+                {
+                    xAccessGranted = pdTRUE;
+                }
+            }
+        }
+
+        return xAccessGranted;
+    }
+
+#endif /* #if ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
+/*-----------------------------------------------------------*/
+
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+    /* RP2350 fork: the buffer check the kernel's own MPU_<API>Impl wrappers use -- and nothing else.
+     * mpu_wrappers_v2_smp.c points their calls here by renaming xPortIsAuthorizedToAccessBuffer while
+     * the upstream file is compiled; every other caller keeps the strict check above.
+     *
+     * Why it exists: application system call code runs privileged on the calling task's system call
+     * stack and calls kernel APIs from there. Each MPU_<API>() builds its parameter block on that
+     * stack, and blocking or copying APIs take buffers in it as well. The system call stack lives in
+     * the TCB, i.e. in the privileged heap and in none of the task's regions, so for an unprivileged
+     * task the strict check refused it -- and xTaskNotifyWait() inside a file system call returned
+     * pdFAIL at once instead of blocking.
+     *
+     * Additionally granted: the calling task's own system call stack, and only while that task is
+     * inside an APPLICATION system call. During a kernel system call -- the only way an unprivileged
+     * task reaches an MPU_<API>Impl with pointers of its own choosing -- the flag is clear and the
+     * check is exactly the strict one, so a task cannot aim a kernel API at its own saved frames.
+     * The application system calls validate every task pointer with the strict check before handing
+     * it on (pico-frtos/docs/mpu-port.md, "The privileged heap"). */
+    BaseType_t xPortIsAuthorizedToAccessBufferFromWrapper( const void * pvBuffer,
+                                                           uint32_t ulBufferLength,
+                                                           uint32_t ulAccessRequested ) PRIVILEGED_FUNCTION;
+
+    BaseType_t xPortIsAuthorizedToAccessBufferFromWrapper( const void * pvBuffer,
+                                                           uint32_t ulBufferLength,
+                                                           uint32_t ulAccessRequested ) /* PRIVILEGED_FUNCTION */
+    {
+        BaseType_t xAccessGranted = xPortIsAuthorizedToAccessBuffer( pvBuffer, ulBufferLength, ulAccessRequested );
+
+        if( ( xAccessGranted == pdFALSE ) && ( xSchedulerRunning != pdFALSE ) && ( ulBufferLength > 0UL ) )
+        {
+            const xMPU_SETTINGS * xTaskMpuSettings = xTaskGetMPUSettings( NULL );
+
+            if( ( ( xTaskMpuSettings->ulTaskFlags & portTASK_IN_APP_SYSTEM_CALL_FLAG ) == portTASK_IN_APP_SYSTEM_CALL_FLAG ) &&
+                ( portADD_UINT32_WILL_OVERFLOW( ( ( uint32_t ) pvBuffer ), ( ulBufferLength - 1UL ) ) == pdFALSE ) )
+            {
+                const uint32_t ulStackStart = ( uint32_t ) xTaskMpuSettings->xSystemCallStackInfo.ulSystemCallStackBuffer;
+                const uint32_t ulStackEnd = ulStackStart + ( uint32_t ) sizeof( xTaskMpuSettings->xSystemCallStackInfo.ulSystemCallStackBuffer ) - 1UL;
+
+                if( portIS_ADDRESS_WITHIN_RANGE( ( uint32_t ) pvBuffer, ulStackStart, ulStackEnd ) &&
+                    portIS_ADDRESS_WITHIN_RANGE( ( ( uint32_t ) pvBuffer ) + ulBufferLength - 1UL, ulStackStart, ulStackEnd ) )
                 {
                     xAccessGranted = pdTRUE;
                 }
