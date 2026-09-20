@@ -345,8 +345,15 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * test built on it would hand that task the right to delete the child. Serials come from a counter
  * that only ever counts up, so a dead creator's number is never issued again and the test simply
  * stops matching. Both are set once, in vPortStoreTaskMPUSettings()'s creation call, and no API
- * writes them afterwards; xMPU_SETTINGS lives in the TCB, which is privileged memory. Zero means
- * "none": the parent of a task created before the scheduler ran. */
+ * writes them afterwards.
+ *
+ * That leaves where they live, which is not this port's to guarantee: xMPU_SETTINGS sits in the TCB,
+ * and a TCB is privileged memory only if the integration puts it there. A statically created task's
+ * TCB is wherever the application declared it, and a dynamically created one is whatever
+ * pvPortMalloc() returned -- from an ordinary heap that is memory every unprivileged task may write,
+ * and the ownership test built on these two words is then worth nothing.
+ *
+ * Zero means "none": the parent of a task created before the scheduler ran. */
         uint32_t ulTaskSerial;
         uint32_t ulParentSerial;
 
