@@ -741,6 +741,18 @@
  * taken. It sits in the kernel's creation trace hooks instead: every MPU_<API>Create() wrapper takes
  * its slot before it calls into the kernel, so the scan below already sees the new object. Kernel
  * objects created without a wrapper fire the hooks too and merely cause a redundant scan. */
+/* See mpu_wrappers_smp.h. A plain forward, and that is the whole point: by this line
+ * MPU_WRAPPERS_INCLUDED_FROM_API_FILE is undefined and task.h has been parsed without the MPU
+ * renames, so the name below is the kernel's own function and not MPU_uxTaskGetSystemState(). */
+    UBaseType_t MPU_uxPortGetSystemState( TaskStatus_t * const pxTaskStatusArray,
+                                          const UBaseType_t uxArraySize,
+                                          configRUN_TIME_COUNTER_TYPE * const pulTotalRunTime ) /* PRIVILEGED_FUNCTION */
+    {
+        return uxTaskGetSystemState( pxTaskStatusArray, uxArraySize, pulTotalRunTime );
+    }
+
+/*-----------------------------------------------------------*/
+
     #if ( portKERNEL_OBJECT_POOL_STATS == 1 )
 
         PRIVILEGED_DATA static UBaseType_t uxKernelObjectPoolPeak = 0;

@@ -65,6 +65,31 @@
  */
     TaskHandle_t MPU_xPortResolveTaskHandle( TaskHandle_t xTask ) PRIVILEGED_FUNCTION;
 
+/**
+ * @brief The task-list snapshot for privileged code, without the wrapper's buffer check.
+ *
+ * MPU_uxTaskGetSystemState() checks that @p pxTaskStatusArray is writable *by the calling task* --
+ * xPortIsAuthorizedToAccessBufferFromWrapper(), i.e. the task's own regions plus its system call
+ * stack -- and returns 0 when it is not. That is the right question for an unprivileged caller
+ * handing in a buffer of its own, and the wrong one for privileged framework code whose buffer is a
+ * privileged object in the first place: a TaskStatus_t array holds raw TCB pointers, so privileged
+ * memory is exactly where it belongs, and there it fails the check. The snapshot then comes back
+ * empty with no error, which is how a status report loses its task list and a fault report its task
+ * names.
+ *
+ * So this exists for the same reason MPU_xPortResolveTaskHandle() does: privileged code that has to
+ * reach past the wrapper layer. It forwards to the kernel function unchanged -- which is all
+ * MPU_uxTaskGetSystemStateImpl() does once its check passes, so the array is identical either way.
+ *
+ * @note PRIVILEGED code only, and it validates nothing. An unprivileged caller cannot reach it (the
+ *       symbol is in privileged flash and is in no system call table), and a privileged caller is
+ *       inside the trust boundary. A buffer that an unprivileged task supplied must be checked with
+ *       xPortIsAuthorizedToAccessBuffer() *before* it gets here, like everywhere else.
+ */
+    UBaseType_t MPU_uxPortGetSystemState( TaskStatus_t * const pxTaskStatusArray,
+                                          const UBaseType_t uxArraySize,
+                                          configRUN_TIME_COUNTER_TYPE * const pulTotalRunTime ) PRIVILEGED_FUNCTION;
+
     #if ( portKERNEL_OBJECT_POOL_STATS == 1 )
 
 /**
@@ -92,6 +117,11 @@
 
 /* Task handles are plain TCB pointers without wrappers v2, so resolving one is the identity. */
     #define MPU_xPortResolveTaskHandle( xTask )    ( xTask )
+
+/* Without wrappers v2 there is no wrapper in front of the kernel API and therefore no buffer check
+ * to reach past: the call is the kernel function. */
+    #define MPU_uxPortGetSystemState( pxTaskStatusArray, uxArraySize, pulTotalRunTime ) \
+    uxTaskGetSystemState( ( pxTaskStatusArray ), ( uxArraySize ), ( pulTotalRunTime ) )
 
 #endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 

@@ -155,6 +155,11 @@ FreeRTOS and cannot carry local commits. The full analysis is in that file's hea
 `pico-frtos/docs/mpu-port.md` (section "Die SMP-Lücke in den v2-Wrappern"); it also names the gap
 still open for Stufe B (`xTaskCreateRestricted*AffinitySet`).
 
+The same file carries the exports for privileged framework code that has to reach a kernel function
+the wrapper layer would otherwise answer wrongly: `MPU_xPortResolveTaskHandle()` and 
+`MPU_uxPortGetSystemState()`. Both validate nothing and neither is in a system call table; they live
+in privileged flash, so unprivileged code cannot execute them.
+
 A second Stufe-A-only lever lives in the same file: `portFORCE_TASK_PRIVILEGE` (default 1) makes the
 task-creation wrappers OR `portPRIVILEGE_BIT` into `uxPriority`. Neither the pico-sdk nor its vendored
 lwIP is MPU-aware, and they create tasks without the bit -- which `MPU_xTaskCreate()` rejects outright
@@ -188,10 +193,13 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
    `mpu_wrappers_v2_smp.c` renames `xPortIsAuthorizedToAccessBuffer` to it while the upstream wrappers
    are compiled, so only the `MPU_<API>Impl` functions use it. It additionally accepts the calling
    task's own system call stack, and only during an application system call. Needed once the TCB --
-   and with it the system call stack -- lives in privileged memory: framework code running inside an
-   application system call calls kernel APIs whose parameter blocks sit on that stack, and the strict
-   check refused them (`xTaskNotifyWait()` returned `pdFAIL` without blocking). The upstream name keeps
-   upstream semantics for every other caller.
+   and with it the system call stack -- lives in privileged memory. 
+6. **`MPU_uxPortGetSystemState()`** — `mpu_wrappers_smp.h`/`mpu_wrappers_v2_smp.c` gain the task-list
+   snapshot without the wrapper's buffer check, beside `MPU_xPortResolveTaskHandle()`. The buffer that
+   check asks about is a `TaskStatus_t` array, which holds raw TCB pointers and therefore belongs in
+   privileged memory — where it fails a check made against the *calling* task's rights, so the
+   snapshot came back empty with no error at all. Depends on step 5 only for the shape of the problem,
+   not for the code.
 
 Fork tags are `<kernel version>_<fork revision>`; the kernel-pin move to V11.3.1 restarts the suffix.
 
