@@ -303,17 +303,43 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
  *
  * Deliberately NOT defined in the non-MPU port: nothing there creates a restricted task, so the
  * hook would only cost a call per task deletion. See RP2350_ARM_NTZ_MPU/README.md. */
+/* The port's own half of the cleanup, which is not the consumer's hook and must run whether or not
+ * there is one: an unprivileged task owns a system call stack from the privileged heap (see
+ * xSYSTEM_CALL_STACK_INFO in portmacrocommon.h) and this is where it goes back. Taken as void * so
+ * that portmacro.h needs no kernel type; the macro expands in tasks.c, where TCB_t is complete. */
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+    /* No PRIVILEGED_FUNCTION here, for the reason given at vPortCleanUpTCB() below. */
+    void vPortFreeSystemCallStack( void * pxTCB );
+
+    #define portFREE_SYSTEM_CALL_STACK( pxTCB )    vPortFreeSystemCallStack( ( void * ) ( pxTCB ) )
+
+#else
+
+    #define portFREE_SYSTEM_CALL_STACK( pxTCB )    do {} while( 0 )
+
+#endif
+
 #if ( ( configENABLE_MPU == 1 ) && defined( configNUM_THREAD_LOCAL_STORAGE_POINTERS ) && ( configNUM_THREAD_LOCAL_STORAGE_POINTERS > 0 ) )
 
     /* No PRIVILEGED_FUNCTION here: portmacro.h is parsed from portable.h, before mpu_wrappers.h has
      * defined that macro. The definition in port.c carries the placement. */
     void vPortCleanUpTCB( void * const * pvTlsPointers );
 
-    #define portCLEAN_UP_TCB( pxTCB )    vPortCleanUpTCB( ( pxTCB )->pvThreadLocalStoragePointers )
+    #define portCLEAN_UP_TCB( pxTCB )                        \
+    do {                                                     \
+        portFREE_SYSTEM_CALL_STACK( pxTCB );                 \
+        vPortCleanUpTCB( ( pxTCB )->pvThreadLocalStoragePointers ); \
+    } while( 0 )
 
     /* Separate marker for consumers, because #ifdef portCLEAN_UP_TCB tells them nothing: FreeRTOS.h
      * defines it as a ( void ) no-op when no port did, so it is set in *every* build. */
     #define portCLEAN_UP_TCB_HOOK        1
+
+#elif ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+    /* No consumer hook in this configuration, but the system call stack still has an owner. */
+    #define portCLEAN_UP_TCB( pxTCB )    portFREE_SYSTEM_CALL_STACK( pxTCB )
 
 #endif
 

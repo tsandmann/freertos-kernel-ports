@@ -1438,10 +1438,17 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
          *    because the assembly SVC handler checks that before calling
          *    this function.
          */
+        /* RP2350 fork: condition 5 is the fork's, and it is what makes the on-demand system call
+         * stack safe. A privileged task has none (portmacrocommon.h), and it also has no way to get
+         * here -- every wrapper branches straight to the implementation for a privileged caller. The
+         * check is the backstop for the case that is left: a privileged task that raises the SVC by
+         * some route nobody intended. Refusing it is what upstream does for every other malformed
+         * call, and it is infinitely better than writing an exception frame through NULL. */
         if( ( ulSystemCallLocation >= ( uint32_t ) __syscalls_flash_start__ ) &&
             ( ulSystemCallLocation <= ( uint32_t ) __syscalls_flash_end__ ) &&
             ( pxMpuSettings->xSystemCallStackInfo.pulTaskStack == NULL ) &&
-            ( uxSystemCallImplementation != ( UBaseType_t ) 0 ) )
+            ( uxSystemCallImplementation != ( UBaseType_t ) 0 ) &&
+            ( pxMpuSettings->xSystemCallStackInfo.pulSystemCallStack != NULL ) )
         {
             pulSystemCallStack = pxMpuSettings->xSystemCallStackInfo.pulSystemCallStack;
 
@@ -1479,7 +1486,7 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
             if( ulSystemCallStackPadWords > 0UL )
             {
                 uint32_t ulPad = ulSystemCallStackPadWords;
-                const uint32_t ulMaxPad = ( uint32_t ) configSYSTEM_CALL_STACK_SIZE - ulHardwareSavedExceptionFrameSize;
+                const uint32_t ulMaxPad = pxMpuSettings->xSystemCallStackInfo.ulSystemCallStackWords - ulHardwareSavedExceptionFrameSize;
 
                 if( ulPad > ulMaxPad )
                 {
@@ -1810,15 +1817,49 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
         #if ( configUSE_MPU_WRAPPERS_V1 == 0 )
         {
-            /* Ensure that the system call stack is double word aligned. */
-            xMPUSettings->xSystemCallStackInfo.pulSystemCallStack = &( xMPUSettings->xSystemCallStackInfo.ulSystemCallStackBuffer[ configSYSTEM_CALL_STACK_SIZE - 1 ] );
-            xMPUSettings->xSystemCallStackInfo.pulSystemCallStack = ( uint32_t * ) ( ( uint32_t ) ( xMPUSettings->xSystemCallStackInfo.pulSystemCallStack ) &
-                                                                                     ( uint32_t ) ( ~( portBYTE_ALIGNMENT_MASK ) ) );
+            /* RP2350 fork: the system call stack is allocated here, and only for a task that can
+             * actually raise a system call -- see xSYSTEM_CALL_STACK_INFO in portmacrocommon.h.
+             *
+             * "Only when it is still NULL" is not a micro-optimisation but required: this function is
+             * also called by vTaskAllocateMPURegions() for a task that already exists (tasks.c), with
+             * pxBottomOfStack NULL and this whole block running a second time. Allocating again there
+             * would leak the first run. A fresh TCB arrives zeroed (every prvInitialiseNewTask() path
+             * memsets it), so a NULL pointer here reliably means "not allocated yet".
+             *
+             * pvPortMalloc() never returns NULL in this project -- pico-utils' freertos_support.c
+             * reports through platform_panic_oom() instead -- which is what lets a function with no
+             * way to fail allocate at all. A port without that contract has to check, and
+             * vSystemCallEnter() refuses the call rather than dereferencing NULL either way. */
+            if( xRunPrivileged == pdFALSE )
+            {
+                if( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer == NULL )
+                {
+                    xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer =
+                        ( uint32_t * ) pvPortMalloc( ( size_t ) configSYSTEM_CALL_STACK_SIZE * sizeof( uint32_t ) );
+                    configASSERT( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer != NULL );
+                    xMPUSettings->xSystemCallStackInfo.ulSystemCallStackWords = ( uint32_t ) configSYSTEM_CALL_STACK_SIZE;
+                }
+            }
 
-            xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit = &( xMPUSettings->xSystemCallStackInfo.ulSystemCallStackBuffer[ 0 ] );
-            xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit = ( uint32_t * ) ( ( ( uint32_t ) ( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit ) +
-                                                                                            ( uint32_t ) ( portBYTE_ALIGNMENT - 1 ) ) &
-                                                                                          ( uint32_t ) ( ~( portBYTE_ALIGNMENT_MASK ) ) );
+            if( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer != NULL )
+            {
+                /* Ensure that the system call stack is double word aligned. */
+                xMPUSettings->xSystemCallStackInfo.pulSystemCallStack =
+                    &( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer[ xMPUSettings->xSystemCallStackInfo.ulSystemCallStackWords - 1UL ] );
+                xMPUSettings->xSystemCallStackInfo.pulSystemCallStack = ( uint32_t * ) ( ( uint32_t ) ( xMPUSettings->xSystemCallStackInfo.pulSystemCallStack ) &
+                                                                                         ( uint32_t ) ( ~( portBYTE_ALIGNMENT_MASK ) ) );
+
+                xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit = &( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer[ 0 ] );
+                xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit = ( uint32_t * ) ( ( ( uint32_t ) ( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit ) +
+                                                                                                ( uint32_t ) ( portBYTE_ALIGNMENT - 1 ) ) &
+                                                                                              ( uint32_t ) ( ~( portBYTE_ALIGNMENT_MASK ) ) );
+            }
+            else
+            {
+                /* A privileged task: no SVC path, so no stack and nothing to point at. */
+                xMPUSettings->xSystemCallStackInfo.pulSystemCallStack = NULL;
+                xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit = NULL;
+            }
 
             /* This is not NULL only for the duration of a system call. */
             xMPUSettings->xSystemCallStackInfo.pulTaskStack = NULL;
@@ -2324,6 +2365,37 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 #endif /* if ( configNUMBER_OF_CORES > 1 ) */
 /*-----------------------------------------------------------*/
 
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+/* Return an unprivileged task's system call stack to the privileged heap. Reached from
+ * portCLEAN_UP_TCB(), i.e. as prvDeleteTCB()'s first action -- the one point at which the task is
+ * provably gone, long after it stopped executing. A privileged task has none and this is a no-op for
+ * it. Idempotent: the pointer is cleared, so a second call finds nothing.
+ *
+ * The declaration carries PRIVILEGED_FUNCTION, which portmacro.h cannot: it is parsed from
+ * portable.h, before mpu_wrappers.h has defined that macro. Unlike vPortCleanUpTCB() below -- whose
+ * override may live in unprivileged text -- this one is the port's own and belongs in privileged
+ * flash; mpu_text_report.cmake fails the link otherwise. */
+void vPortFreeSystemCallStack( void * pxTCB ) PRIVILEGED_FUNCTION;
+
+void vPortFreeSystemCallStack( void * pxTCB ) /* PRIVILEGED_FUNCTION */
+{
+    xMPU_SETTINGS * pxSettings = xTaskGetMPUSettings( ( TaskHandle_t ) pxTCB );
+
+    if( pxSettings->xSystemCallStackInfo.pulSystemCallStackBuffer != NULL )
+    {
+        vPortFree( pxSettings->xSystemCallStackInfo.pulSystemCallStackBuffer );
+
+        pxSettings->xSystemCallStackInfo.pulSystemCallStackBuffer = NULL;
+        pxSettings->xSystemCallStackInfo.ulSystemCallStackWords = 0UL;
+        pxSettings->xSystemCallStackInfo.pulSystemCallStack = NULL;
+        pxSettings->xSystemCallStackInfo.pulSystemCallStackLimit = NULL;
+    }
+}
+/*-----------------------------------------------------------*/
+
+#endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
+
 #ifdef portCLEAN_UP_TCB_HOOK
 
 /* Weak default for the per-task cleanup hook declared in portmacro.h, so a consumer that does not
@@ -2773,10 +2845,14 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
             if( ( ( xTaskMpuSettings->ulTaskFlags & portTASK_IN_APP_SYSTEM_CALL_FLAG ) == portTASK_IN_APP_SYSTEM_CALL_FLAG ) &&
                 ( portADD_UINT32_WILL_OVERFLOW( ( ( uint32_t ) pvBuffer ), ( ulBufferLength - 1UL ) ) == pdFALSE ) )
             {
-                const uint32_t ulStackStart = ( uint32_t ) xTaskMpuSettings->xSystemCallStackInfo.ulSystemCallStackBuffer;
-                const uint32_t ulStackEnd = ulStackStart + ( uint32_t ) sizeof( xTaskMpuSettings->xSystemCallStackInfo.ulSystemCallStackBuffer ) - 1UL;
+                const uint32_t ulStackStart = ( uint32_t ) xTaskMpuSettings->xSystemCallStackInfo.pulSystemCallStackBuffer;
+                const uint32_t ulStackEnd = ulStackStart + ( xTaskMpuSettings->xSystemCallStackInfo.ulSystemCallStackWords * ( uint32_t ) sizeof( uint32_t ) ) - 1UL;
 
-                if( portIS_ADDRESS_WITHIN_RANGE( ( uint32_t ) pvBuffer, ulStackStart, ulStackEnd ) &&
+                /* A privileged task has no system call stack, and the range would then be a
+                 * one-element window at address 0 -- so the grant is skipped outright. It cannot be
+                 * reached anyway: the flag this branch tests is only set on the SVC path. */
+                if( ( xTaskMpuSettings->xSystemCallStackInfo.pulSystemCallStackBuffer != NULL ) &&
+                    portIS_ADDRESS_WITHIN_RANGE( ( uint32_t ) pvBuffer, ulStackStart, ulStackEnd ) &&
                     portIS_ADDRESS_WITHIN_RANGE( ( ( uint32_t ) pvBuffer ) + ulBufferLength - 1UL, ulStackStart, ulStackEnd ) )
                 {
                     xAccessGranted = pdTRUE;

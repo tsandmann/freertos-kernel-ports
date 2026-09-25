@@ -236,7 +236,22 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  */
         typedef struct SYSTEM_CALL_STACK_INFO
         {
-            uint32_t ulSystemCallStackBuffer[ configSYSTEM_CALL_STACK_SIZE ];
+            /* RP2350 fork: the run itself, not an array inline in the TCB.
+             *
+             * Upstream gives every task configSYSTEM_CALL_STACK_SIZE words whether it can raise a
+             * system call or not -- and a privileged task never can: every wrapper, the kernel's and
+             * this port's application ones alike, reads CONTROL.nPRIV and branches straight to the
+             * implementation for a privileged caller. The SVC path, and with it this stack, exists
+             * for unprivileged tasks only. On the framework's task set that was 768 bytes of
+             * privileged heap for each of a dozen privileged tasks, about 9 KB, held for the whole
+             * run and never touched.
+             *
+             * So it is allocated in vPortStoreTaskMPUSettings() for an unprivileged task and left
+             * NULL for a privileged one, and released through portCLEAN_UP_TCB(). NULL is therefore
+             * a state the code has to carry: vSystemCallEnter() refuses a system call without a
+             * stack rather than writing through the null pointer. */
+            uint32_t * pulSystemCallStackBuffer; /**< the run, or NULL for a privileged task */
+            uint32_t ulSystemCallStackWords;     /**< its length in words, 0 for a privileged task */
             uint32_t * pulSystemCallStack;
             uint32_t * pulSystemCallStackLimit;
             uint32_t * pulTaskStack;

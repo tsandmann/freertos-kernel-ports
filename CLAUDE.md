@@ -158,7 +158,9 @@ still open for Stufe B (`xTaskCreateRestricted*AffinitySet`).
 The same file carries the exports for privileged framework code that has to reach a kernel function
 the wrapper layer would otherwise answer wrongly: `MPU_xPortResolveTaskHandle()` and 
 `MPU_uxPortGetSystemState()`. Both validate nothing and neither is in a system call table; they live
-in privileged flash, so unprivileged code cannot execute them.
+in privileged flash, so unprivileged code cannot execute them. `port.c`'s
+`vPortFreeSystemCallStack()` is privileged for the same reason, and unlike `vPortCleanUpTCB()` it is
+not a hook a consumer may override.
 
 A second Stufe-A-only lever lives in the same file: `portFORCE_TASK_PRIVILEGE` (default 1) makes the
 task-creation wrappers OR `portPRIVILEGE_BIT` into `uxPriority`. Neither the pico-sdk nor its vendored
@@ -200,6 +202,15 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
    privileged memory — where it fails a check made against the *calling* task's rights, so the
    snapshot came back empty with no error at all. Depends on step 5 only for the shape of the problem,
    not for the code.
+7. **The system call stack on demand** — `portmacrocommon.h` turns `xSYSTEM_CALL_STACK_INFO`'s inline
+   `ulSystemCallStackBuffer[]` into a pointer plus a length; `port.c` allocates it in
+   `vPortStoreTaskMPUSettings()` only for `xRunPrivileged == pdFALSE` and releases it through a new
+   `vPortFreeSystemCallStack()` that `portCLEAN_UP_TCB()` calls beside the consumer hook. 
+   Three details carry it: the allocation is skipped when the pointer is already non-NULL, because
+   `vTaskAllocateMPURegions()` re-enters this function for an existing task ; `vSystemCallEnter()`
+   gained a fifth condition and refuses a call without a stack rather than writing an exception frame
+   through NULL; and `xPortIsAuthorizedToAccessBufferFromWrapper()` takes its range from the pointer
+   and the stored length. Depends on step 5 for that last one.
 
 Fork tags are `<kernel version>_<fork revision>`; the kernel-pin move to V11.3.1 restarts the suffix.
 
