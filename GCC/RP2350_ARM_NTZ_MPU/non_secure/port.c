@@ -3062,6 +3062,19 @@ BaseType_t xPortIsInsideInterrupt( void )
 #endif /* if ( configSUPPORT_PICO_SYNC_INTEROP == 1 ) || ( configSUPPORT_PICO_TIME_INTEROP == 1 ) */
 
 #if ( configSUPPORT_PICO_SYNC_INTEROP == 1 )
+
+/* DIVERGENCE from the plain port: a task's owner id is its serial, not its TCB address. Two reasons:
+ * A TCB address is reused as soon as the task is deleted and its memory freed, so a task that dies
+ * holding a recursive lock leaves an owner id behind that the next task allocated at the same address
+ * will recognise as its own -- it then re-enters that lock and may release it. The serial is never 
+ * reused (see ulNextTaskSerial). And the id is handed to unprivileged code through the 
+ * pico_frtos_lock_owner_id() system call.
+ *
+ * Bit 31 keeps the two id spaces apart: serials count up from 1, and so do the substitutes below
+ * (core number before the scheduler, core + exception * 2 in handler mode), which top out far below
+ * it. LOCK_INVALID_OWNER_ID is all ones and would take 2^31 task creations to reach. */
+    #define portLOCK_OWNER_ID_TASK_BIT    ( 0x80000000UL )
+
     uint32_t ulPortLockGetCurrentOwnerId()
     {
         if( portIS_FREE_RTOS_CORE() )
@@ -3070,17 +3083,15 @@ BaseType_t xPortIsInsideInterrupt( void )
 
             if( !exception )
             {
-                return ( uintptr_t ) xTaskGetCurrentTaskHandle();
+                return xTaskGetMPUSettings( NULL )->ulTaskSerial | portLOCK_OWNER_ID_TASK_BIT;
             }
 
-            /* Note: since ROM as at 0x00000000, these can't be confused with
-             * valid task handles (pointers) in RAM */
+            /* Bit 31 clear, so these can't be confused with a task's id (see above) */
             /* We make all exception handler/core combinations distinct owners */
             return get_core_num() + exception * 2;
         }
 
-        /* Note: since ROM as at 0x00000000, this can't be confused with
-         * valid task handles (pointers) in RAM */
+        /* Bit 31 clear, so this can't be confused with a task's id (see above) */
         return get_core_num();
     }
 
@@ -3212,17 +3223,21 @@ BaseType_t xPortIsInsideInterrupt( void )
  *
  * The spin lock must be held on entry and is released here; it is re-taken briefly afterwards to
  * unlink. Returns pdTRUE if a notification arrived, pdFALSE on timeout.
+ *
+ * pxKey names the primitive and is only ever compared, never dereferenced; pxSpinLock is the lock
+ * the caller holds. They arrive separately so that nothing here reads the spin lock pointer out of
+ * the primitive a second time -- see vPortLockInternalSpinUnlockWithWaitOn().
  */
-    static BaseType_t prvPortSyncWait( struct lock_core * pxLock,
+    static BaseType_t prvPortSyncWait( const struct lock_core * pxKey,
+                                       spin_lock_t * pxSpinLock,
                                        uint32_t ulLockNum,
                                        uint32_t ulSave,
                                        TickType_t xTicksToWait )
     {
-        spin_lock_t * pxSpinLock = pxLock->spin_lock;
         PortSyncWaiter_t xWaiter;
         uint32_t ulNotified;
 
-        prvPortSyncEnqueue( ulLockNum, &xWaiter, pxLock );
+        prvPortSyncEnqueue( ulLockNum, &xWaiter, pxKey );
         spin_unlock( pxSpinLock, ulSave );
 
         /* Clear-on-exit: a surplus count would only cause a spurious return later, which the SDK
@@ -3237,15 +3252,29 @@ BaseType_t xPortIsInsideInterrupt( void )
         return ( ulNotified != 0 ) ? pdTRUE : pdFALSE;
     }
 
-    void vPortLockInternalSpinUnlockWithWait( struct lock_core * pxLock,
-                                              uint32_t ulSave )
+/* The three SDK interop hooks come in two shapes. The `...On` variants take the primitive's
+ * identity (pxKey, only ever compared) and the spin lock it is guarded by (pxSpinLock, the one
+ * actually operated) as separate arguments, and read neither out of the other. The SDK-shaped
+ * functions after them are thin wrappers that read pxLock->spin_lock exactly once.
+ *
+ * DIVERGENCE from the plain port, and the reason is the MPU. pico_sync is reachable from an
+ * unprivileged task through application system calls (pico-utils/pico/mpu_syscalls.c), and there
+ * the lock_core lives in memory that task -- and every other task in its zone -- can write. The
+ * system call validates the spin lock pointer once, into a local; if this code then fetched it
+ * again from the lock_core, a second task could swap it in between and have privileged code unlock
+ * (store 0 to) an address of its choosing. So the validated pointer is passed in, and the lock_core
+ * address is kept only as the wait-list key, which never has to be trusted: at worst a foreign key
+ * wakes nobody, or wakes a task that re-checks its condition and blocks again. */
+    void vPortLockInternalSpinUnlockWithWaitOn( const struct lock_core * pxKey,
+                                                spin_lock_t * pxSpinLock,
+                                                uint32_t ulSave )
     {
         configASSERT( !portCHECK_IF_IN_ISR() );
-        configASSERT( pxLock->spin_lock );
+        configASSERT( pxSpinLock );
 
         if( !portIS_FREE_RTOS_CORE() )
         {
-            spin_unlock( pxLock->spin_lock, ulSave );
+            spin_unlock( pxSpinLock, ulSave );
             __wfe();
         }
         else
@@ -3267,15 +3296,16 @@ BaseType_t xPortIsInsideInterrupt( void )
              * incremented our notification value, in which case the wait below returns at once.
              * There is no window in between, because a task notification is per-task state rather
              * than a bit shared with unrelated waiters. */
-            ( void ) prvPortSyncWait( pxLock, spin_lock_get_num( pxLock->spin_lock ),
+            ( void ) prvPortSyncWait( pxKey, pxSpinLock, spin_lock_get_num( pxSpinLock ),
                                       ulSave, portMAX_DELAY );
         }
     }
 
-    void vPortLockInternalSpinUnlockWithNotify( struct lock_core * pxLock,
-                                                uint32_t ulSave )
+    void vPortLockInternalSpinUnlockWithNotifyOn( const struct lock_core * pxKey,
+                                                  spin_lock_t * pxSpinLock,
+                                                  uint32_t ulSave )
     {
-        uint32_t ulLockNum = spin_lock_get_num( pxLock->spin_lock );
+        uint32_t ulLockNum = spin_lock_get_num( pxSpinLock );
 
         if( portIS_FREE_RTOS_CORE() )
         {
@@ -3287,14 +3317,14 @@ BaseType_t xPortIsInsideInterrupt( void )
             /* Takes the waiters off the list while the lock is still held and releases it before
              * notifying, so a notify can neither miss a waiter that enqueued under this lock nor
              * touch a node after its owner has been woken. */
-            prvPortSyncNotify( pxLock->spin_lock, ulLockNum, pxLock, ulSave,
+            prvPortSyncNotify( pxSpinLock, ulLockNum, pxKey, ulSave,
                                portCHECK_IF_IN_ISR() ? pdTRUE : pdFALSE );
         }
         else
         {
             __sev();
             #if ( configNUMBER_OF_CORES == 1 )
-                if( pxCrossCoreSpinLock != pxLock->spin_lock )
+                if( pxCrossCoreSpinLock != pxSpinLock )
                 {
                     spin_lock_unsafe_blocking( pxCrossCoreSpinLock );
                     ulCrossCoreLockMask |= ( 1u << ulLockNum );
@@ -3312,21 +3342,22 @@ BaseType_t xPortIsInsideInterrupt( void )
                     multicore_doorbell_set_other_core(cDoorbellNum);
                 }
             #endif /* configNUMBER_OF_CORES == 1 */
-            spin_unlock( pxLock->spin_lock, ulSave );
+            spin_unlock( pxSpinLock, ulSave );
         }
     }
 
-    bool xPortLockInternalSpinUnlockWithBestEffortWaitOrTimeout( struct lock_core * pxLock,
-                                                                 uint32_t ulSave,
-                                                                 absolute_time_t uxUntil )
+    bool xPortLockInternalSpinUnlockWithBestEffortWaitOrTimeoutOn( const struct lock_core * pxKey,
+                                                                   spin_lock_t * pxSpinLock,
+                                                                   uint32_t ulSave,
+                                                                   absolute_time_t uxUntil )
     {
         configASSERT( !portCHECK_IF_IN_ISR() );
-        configASSERT( pxLock->spin_lock );
+        configASSERT( pxSpinLock );
 
         /* note no need to check LIB_PICO_MULTICORE, as this is always returns true if that is not defined */
         if( !portIS_FREE_RTOS_CORE() )
         {
-            spin_unlock( pxLock->spin_lock, ulSave );
+            spin_unlock( pxSpinLock, ulSave );
             return best_effort_wfe_or_timeout( uxUntil );
         }
         else
@@ -3338,15 +3369,15 @@ BaseType_t xPortIsInsideInterrupt( void )
 
             if( uxTicksToWait )
             {
-                /* Same wait-list mechanism as vPortLockInternalSpinUnlockWithWait(); see there.
+                /* Same wait-list mechanism as vPortLockInternalSpinUnlockWithWaitOn(); see there.
                  * Only the bound differs. */
-                ( void ) prvPortSyncWait( pxLock, spin_lock_get_num( pxLock->spin_lock ),
+                ( void ) prvPortSyncWait( pxKey, pxSpinLock, spin_lock_get_num( pxSpinLock ),
                                           ulSave, uxTicksToWait );
                 xBlocked = pdTRUE;
             }
             else
             {
-                spin_unlock( pxLock->spin_lock, ulSave );
+                spin_unlock( pxSpinLock, ulSave );
             }
 
             if( time_reached( uxUntil ) )
@@ -3371,6 +3402,25 @@ BaseType_t xPortIsInsideInterrupt( void )
                 return false;
             }
         }
+    }
+
+    void vPortLockInternalSpinUnlockWithWait( struct lock_core * pxLock,
+                                              uint32_t ulSave )
+    {
+        vPortLockInternalSpinUnlockWithWaitOn( pxLock, pxLock->spin_lock, ulSave );
+    }
+
+    void vPortLockInternalSpinUnlockWithNotify( struct lock_core * pxLock,
+                                                uint32_t ulSave )
+    {
+        vPortLockInternalSpinUnlockWithNotifyOn( pxLock, pxLock->spin_lock, ulSave );
+    }
+
+    bool xPortLockInternalSpinUnlockWithBestEffortWaitOrTimeout( struct lock_core * pxLock,
+                                                                 uint32_t ulSave,
+                                                                 absolute_time_t uxUntil )
+    {
+        return xPortLockInternalSpinUnlockWithBestEffortWaitOrTimeoutOn( pxLock, pxLock->spin_lock, ulSave, uxUntil );
     }
 
     #if ( configSUPPORT_PICO_SYNC_INTEROP == 1 )

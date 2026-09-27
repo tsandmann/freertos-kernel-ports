@@ -211,6 +211,16 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
    gained a fifth condition and refuses a call without a stack rather than writing an exception frame
    through NULL; and `xPortIsAuthorizedToAccessBufferFromWrapper()` takes its range from the pointer
    and the stored length. Depends on step 5 for that last one.
+8. **pico_sync interop with a validated spin lock, and serial owner ids** — `port.c` gains
+   `vPortLockInternalSpinUnlockWithWaitOn()`, `…WithNotifyOn()` and
+   `xPortLockInternalSpinUnlockWithBestEffortWaitOrTimeoutOn()`, which take the primitive's
+   `lock_core` address and its spin lock separately; the three SDK hooks became wrappers that read
+   `pxLock->spin_lock` once. The consumer's pico_sync system calls validate the spin lock pointer out
+   of unprivileged memory and must not have it re-read behind them. Same commit: 
+   `ulPortLockGetCurrentOwnerId()` returns `ulTaskSerial | 0x80000000` for a task instead of its TCB
+   address — never reused, so a lock stranded by a deleted task is not inherited by the next task at
+   the same address, and no privileged address reaches unprivileged code through the owner-id system
+   call. The plain port keeps the TCB address (it has no serial).
 
 Fork tags are `<kernel version>_<fork revision>`; the kernel-pin move to V11.3.1 restarts the suffix.
 
