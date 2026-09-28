@@ -84,7 +84,7 @@ What differs from the sibling port:
    deliberately not reported -- it describes the *parent's* stack.
  * `port.c`: `xPortIsAuthorizedToAccessBuffer()` also grants **read-only access to the unprivileged
    flash**. Upstream walks the calling task's own `xRegionsSettings[]` and nothing else, so it never
-   sees the four regions `prvSetupMPU()` programs globally -- one of which is read-only *for both
+   sees the three regions `prvSetupMPU()` programs globally -- one of which is read-only *for both
    privilege levels* and covers `.rodata`. Refusing a pointer into it is a false negative: the
    caller can copy the same bytes into its own buffer and pass that, so the check buys a copy rather
    than isolation, and whether a `const` argument arrives as the caller's pointer or as a copy can
@@ -190,7 +190,7 @@ two privilege levels:
 #define configUSE_MPU_WRAPPERS_V1               0
 #define configENABLE_TRUSTZONE                  0
 #define configRUN_FREERTOS_SECURE_ONLY          1
-/* Cortex-M33: 8 regions, 4 of them taken by prvSetupMPU(), 4 configurable per task. */
+/* Cortex-M33: 8 regions, 3 of them taken by prvSetupMPU(), 1 by the task's stack, 4 configurable per task. */
 #define configTOTAL_MPU_REGIONS                 8
 #define configSYSTEM_CALL_STACK_SIZE            128
 #define configPROTECTED_KERNEL_OBJECT_POOL_SIZE 64
@@ -240,6 +240,9 @@ Some additional `config` options are defined [here](include/rp2040_config.h) whi
   notification array and must not be used for anything else on a task that can block in an
   SDK synchronisation primitive — which in practice means any task, as `malloc` and stdio
   can reach one. Size `configTASK_NOTIFICATION_ARRAY_ENTRIES` accordingly
+- `xPortIsAuthorizedToAccessBuffer()` refuses a buffer of length 0 for an unprivileged task
+  (`ulBufferLength - 1` wraps). Upstream behaviour; a system call that allows an empty transfer has
+  to skip the check for it
 - There is no TrustZone version
 - `configUSE_MPU_WRAPPERS_V1 1` is untested here; the fork was written for the v2 wrappers
 - Only `configTOTAL_MPU_REGIONS 8` is exercised. The 16-region path in `portasm.c` is upstream code

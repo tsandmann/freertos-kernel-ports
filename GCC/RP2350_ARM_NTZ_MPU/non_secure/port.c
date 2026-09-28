@@ -2747,6 +2747,10 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
 
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
 
+/* A buffer of length 0 is refused for an unprivileged task: ulBufferLength - 1 wraps to
+ * 0xFFFFFFFF, so the overflow test fails for any address above 0, and at address 0 nothing spans
+ * the resulting range. Upstream behaviour, kept. A caller that allows an empty transfer skips the
+ * check for it rather than asking about zero bytes. */
     BaseType_t xPortIsAuthorizedToAccessBuffer( const void * pvBuffer,
                                                 uint32_t ulBufferLength,
                                                 uint32_t ulAccessRequested ) /* PRIVILEGED_FUNCTION */
@@ -2813,7 +2817,7 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                  * is not one of the task's own regions.
                  *
                  * The loop above walks xRegionsSettings[] only, i.e. the regions configured per
-                 * task. The four regions prvSetupMPU() programs globally are invisible to it, and
+                 * task. The three regions prvSetupMPU() programs globally are invisible to it, and
                  * one of them -- portUNPRIVILEGED_FLASH_REGION -- is portMPU_REGION_READ_ONLY, so
                  * the MPU already lets an unprivileged task read every byte of it. Refusing a
                  * pointer into it here is therefore a false negative: the caller can memcpy the
