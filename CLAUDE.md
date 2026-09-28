@@ -221,6 +221,14 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
    address — never reused, so a lock stranded by a deleted task is not inherited by the next task at
    the same address, and no privileged address reaches unprivileged code through the owner-id system
    call. The plain port keeps the TCB address (it has no serial).
+9. **Access control list: application system calls and inheritance** — for consumers with
+   `configENABLE_ACCESS_CONTROL_LIST = 1`. `xPortIsAuthorizedToAccessKernelObject()` also grants while
+   `portTASK_IN_APP_SYSTEM_CALL_FLAG` is set: framework code inside an application system call uses
+   kernel objects of its own on the caller's behalf, and the list decides only where an unprivileged
+   task picked the handle, i.e. in a kernel system call. `vPortStoreTaskMPUSettings()` copies the
+   creating task's list into the new one in its creation call, beside the lineage stamp -- before the
+   task is on a ready list, which a grant after `xTaskCreate*()` returns cannot guarantee on two cores.
+   Depends on step 5 (the flag) and on the task lineage of step 2 (the same creation call).
 
 Fork tags are `<kernel version>_<fork revision>`; the kernel-pin move to V11.3.1 restarts the suffix.
 

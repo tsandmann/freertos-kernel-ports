@@ -35,6 +35,9 @@
  * task.h is included from an application file. */
 #define MPU_WRAPPERS_INCLUDED_FROM_API_FILE
 
+/* Standard includes. */
+#include <string.h>
+
 /* Scheduler includes. */
 #include "FreeRTOS.h"
 #include "task.h"
@@ -2517,6 +2520,21 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                 const xMPU_SETTINGS * pxParentSettings = xTaskGetMPUSettings( NULL );
 
                 xMPUSettings->ulParentSerial = ( pxParentSettings != NULL ) ? pxParentSettings->ulTaskSerial : 0UL;
+
+                #if ( configENABLE_ACCESS_CONTROL_LIST == 1 )
+                {
+                    /* The child starts with what its creator could reach. Here and not after the
+                     * create call returns: the task is not on a ready list yet, whereas on two cores
+                     * it can be running before xTaskCreate*() is back -- a grant after that is one the
+                     * child may already have needed. A privileged creator holds an empty list (the
+                     * wrappers grant only unprivileged tasks), so this adds nothing there. The
+                     * wrapper still grants the child its own index once the create returns. */
+                    if( pxParentSettings != NULL )
+                    {
+                        ( void ) memcpy( xMPUSettings->ulAccessControlList, pxParentSettings->ulAccessControlList, sizeof( xMPUSettings->ulAccessControlList ) );
+                    }
+                }
+                #endif
             }
             else
             {
@@ -3015,6 +3033,19 @@ BaseType_t xPortIsInsideInterrupt( void )
 
                 if( ( xTaskMpuSettings->ulTaskFlags & portTASK_IS_PRIVILEGED_FLAG ) == portTASK_IS_PRIVILEGED_FLAG )
                 {
+                    xAccessGranted = pdTRUE;
+                }
+                else if( ( xTaskMpuSettings->ulTaskFlags & portTASK_IN_APP_SYSTEM_CALL_FLAG ) == portTASK_IN_APP_SYSTEM_CALL_FLAG )
+                {
+                    /* RP2350 fork: framework code inside an APPLICATION system call. It runs
+                     * privileged on the caller's behalf and uses kernel objects of its own -- a
+                     * driver task it notifies, a queue it posts to -- which the caller's list has no
+                     * reason to hold, and should not. The handle comes from that code, not from the
+                     * task; an application system call that takes a handle from its caller checks it
+                     * itself (pico_frtos_task_delete_child(), pico_frtos_stream_buffer_delete()).
+                     * During a KERNEL system call the flag is clear, so the list below decides
+                     * exactly where an unprivileged task picks the handle. Same split as
+                     * xPortIsAuthorizedToAccessBufferFromWrapper(). */
                     xAccessGranted = pdTRUE;
                 }
                 else
