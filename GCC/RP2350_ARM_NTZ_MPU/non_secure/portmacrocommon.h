@@ -339,8 +339,11 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
 
 /* The RP2350 fork additionally preserves the DCP (double coprocessor) accumulator across a context
  * switch -- PXMD/PYMD/REFD, six words, stored between the task's r4-r11 and the hardware-saved
- * frame. The sibling non-MPU port keeps them on the task stack (portSTACK_LIMIT_PADDING); here the
- * context lives in the TCB, so the room has to be added to MAX_CONTEXT_SIZE instead. */
+ * frame. The sibling non-MPU port keeps them on the task stack and widens the kernel's stack check
+ * by them (portSTACK_LIMIT_PADDING); here the context lives in the TCB, so the room is added to
+ * MAX_CONTEXT_SIZE instead. There is no portSTACK_LIMIT_PADDING in this port: the task stack holds
+ * no DCP words, and stack_macros.h compiles the check out for every MPU port anyway -- PSPLIM and the
+ * stack region are what catch an overflow here. */
     #if portUSE_DCP_SAVE_RESTORE
         #define portDCP_CONTEXT_SIZE    6
     #else

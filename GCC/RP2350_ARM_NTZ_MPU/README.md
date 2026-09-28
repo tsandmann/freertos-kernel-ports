@@ -20,7 +20,16 @@ What differs from the sibling port:
  * `portmacro.h`: the inlined `ulPortSetInterruptMaskInline()` / `vPortClearInterruptMaskInline()`
    are kept only for `configENABLE_MPU == 0`; the MPU build uses the out-of-line
    `ulSetInterruptMask()` / `vClearInterruptMask()` from `portasm.c`, which live in the
-   `privileged_functions` section.
+   `privileged_functions` section. Inlining them into the kernel's own sources only was measured:
+   no gain, and the extra privileged flash breaks the hot path's XIP cache arrangement.
+ * `portasm.c`: `PendSV_Handler()` skips the MPU reprogramming when `vTaskSwitchContext()` hands
+   back the task that was just switched out -- the MPU still holds its regions.
+ * `port.c` / `portmacro.h`: `vApplicationInvalidSVCHook()` -- called from the `default:` branch of
+   `vPortSVCHandler_C()` with the SVC number and the caller's PC. The weak default in `port.c` does
+   nothing; a consumer overrides it to make a stray SVC loud in a release build, where
+   `configASSERT()` is empty.
+ * `portmacro.h`: no `portSTACK_LIMIT_PADDING`. The DCP words live in the TCB (above), and
+   `stack_macros.h` compiles the kernel's stack check out for every MPU port.
  * `portmacro.h`: `portSIO_BASE` -- the base address `portasm.c` reads the CPUID from. Defaults to
    the secure `SIO_BASE`; a Non-secure build would point it at `SIO_NONSEC_BASE`.
  * `portmacro.h` / `port.c`: `portCLEAN_UP_TCB()` -- **not** defined in the non-MPU port. It routes

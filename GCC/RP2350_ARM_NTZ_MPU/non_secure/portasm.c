@@ -362,6 +362,7 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "    mrs r4, control                              \n" /* r4 = CONTROL. */
             "    stmia r1!, {r2-r4, lr}                       \n" /* Store original PSP (after hardware has saved context), PSPLIM, CONTROL and LR. */
             "    str r1, [r0]                                 \n" /* Save the location from where the context should be restored as the first member of TCB. */
+            "    mov r4, r0                                   \n" /* r4 = outgoing TCB, callee-saved across vTaskSwitchContext(); r4-r11 are saved already. */
             "                                                 \n"
             " select_next_task:                               \n"
             "    mov r0, %0                                   \n" /* r0 = configMAX_SYSCALL_INTERRUPT_PRIORITY */
@@ -387,6 +388,22 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
                 "    ldr r1, [r1]                                 \n" /* r1 = core number. */
                 "    ldr r0, [r2, r1, LSL #2]                     \n" /* r0 = pxCurrentTCBs[ get_core_num() ]. */
             #endif /* configNUMBER_OF_CORES == 1 */
+            "                                                 \n"
+            /* Same task in as out -- a yield nobody was waiting for, a time slice with no peer
+             * ready -- and the MPU already holds its regions: they were programmed when it was
+             * switched in on this core, and it cannot have run anywhere else since, because its
+             * context was saved by this very exception. The context is still restored below; only
+             * the reprogramming is skipped.
+             *
+             * Two things change the regions of a running task without a switch, and both stay
+             * correct. vTaskAllocateMPURegions() on the calling task rewrites its TCB copy, which
+             * takes effect at its next switch-in rather than at its next yield. A fault handler that
+             * flips a region's permissions in the hardware is undone by the next *reprogramming*: the
+             * region may therefore stay flipped across a yield-to-self, which such a handler has to
+             * tolerate anyway, since an interrupt returning to the same task does not reprogram
+             * either. */
+            "    cmp r0, r4                                   \n" /* Incoming TCB == outgoing TCB? */
+            "    beq restore_context                          \n" /* Then the MPU is already programmed for it. */
             "                                                 \n"
             "    dmb                                          \n" /* Complete outstanding transfers before disabling MPU. */
             "    ldr r1, =0xe000ed94                          \n" /* r1 = 0xe000ed94 [Location of MPU_CTRL]. */

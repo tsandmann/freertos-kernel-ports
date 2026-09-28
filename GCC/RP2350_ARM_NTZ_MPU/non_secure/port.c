@@ -1357,9 +1357,29 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
         default:
             /* Incorrect SVC call. */
             configASSERT( pdFALSE );
+
+            #if ( configENABLE_MPU == 1 )
+                vApplicationInvalidSVCHook( ucSVCNumber, ulPC );
+            #endif /* configENABLE_MPU == 1 */
     }
 }
 /*-----------------------------------------------------------*/
+
+#if ( configENABLE_MPU == 1 )
+
+/* Weak default for the invalid-SVC hook declared in portmacro.h. It does nothing, and configASSERT()
+ * is empty under NDEBUG, so without an override a stray SVC returns to its caller unreported -- the
+ * override is where a consumer makes it loud. An override need not sit in privileged flash --
+ * privileged code may execute the unprivileged text region. */
+    __attribute__( ( weak ) ) void vApplicationInvalidSVCHook( uint8_t ucSVCNumber,
+                                                               uint32_t ulPC ) /* PRIVILEGED_FUNCTION */
+    {
+        ( void ) ucSVCNumber;
+        ( void ) ulPC;
+    }
+/*-----------------------------------------------------------*/
+
+#endif /* configENABLE_MPU == 1 */
 
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
 
@@ -1485,11 +1505,16 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
             /* Diagnostic padding, see ulSystemCallStackPadWords above. Clamped so that the frame
              * copy below always fits: an overrun must be the handler's, taken in thread mode with
-             * PSPLIM reporting it, never the kernel's in handler mode. */
+             * PSPLIM reporting it, never the kernel's in handler mode.
+             *
+             * The room is the distance between the two pointers, not the buffer's length: both are
+             * aligned inwards in vPortStoreTaskMPUSettings(), so the usable run is up to two words
+             * shorter than the allocation, and a clamp against the length would let the frame copy
+             * land below the buffer -- on the allocator's header of the block. */
             if( ulSystemCallStackPadWords > 0UL )
             {
                 uint32_t ulPad = ulSystemCallStackPadWords;
-                const uint32_t ulMaxPad = pxMpuSettings->xSystemCallStackInfo.ulSystemCallStackWords - ulHardwareSavedExceptionFrameSize;
+                const uint32_t ulMaxPad = ( uint32_t ) ( pulSystemCallStack - pxMpuSettings->xSystemCallStackInfo.pulSystemCallStackLimit ) - ulHardwareSavedExceptionFrameSize;
 
                 if( ulPad > ulMaxPad )
                 {

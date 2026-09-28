@@ -72,10 +72,6 @@
 #define portUSE_DCP_SAVE_RESTORE 1
 #endif
 
-#if portUSE_DCP_SAVE_RESTORE
-#define portSTACK_LIMIT_PADDING 6
-#endif
-
 /* ARMv8-M common port configurations. */
 #include "portmacrocommon.h"
 /*-----------------------------------------------------------*/
@@ -100,6 +96,9 @@
  * therefore keeps the inline copies only for the non-MPU build, where the sibling port
  * (RP2350_ARM_NTZ) is the reference and the call buys nothing; with configENABLE_MPU == 1 the
  * out-of-line portasm.c versions from portmacrocommon.h are used unchanged.
+ *
+ * Inlining them into the kernel's and the port's own sources only -- privileged code throughout,
+ * so the objection above does not apply there -- is not worth it.
  * Same instructions and the same barriers as portasm.c, only without the call. */
 #if ( configENABLE_MPU == 0 )
 
@@ -340,6 +339,28 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
 
     /* No consumer hook in this configuration, but the system call stack still has an owner. */
     #define portCLEAN_UP_TCB( pxTCB )    portFREE_SYSTEM_CALL_STACK( pxTCB )
+
+#endif
+
+/*-----------------------------------------------------------*/
+
+/* Invalid-SVC hook, MPU port only.
+ *
+ * vPortSVCHandler_C() calls it from its default: branch, i.e. for an SVC number that is neither a
+ * system call, nor the system call exit, nor one of the port's own SVCs -- a direct "svc #n" from
+ * code, or a corrupted return into the middle of an instruction stream. configASSERT() already sits
+ * in that branch, but it is empty in a release build, and the SVC then simply returns to its caller.
+ * The hook is the release-build report: the port's weak default does nothing, a consumer overrides it
+ * to halt or count. Runs in handler mode at the SVC's priority, with the SVC number and the stacked
+ * PC of the caller.
+ *
+ * Only the default: branch reports. A system call refused by vSystemCallEnter() (raised from outside
+ * the system call section, re-entered, disabled) takes a different path and stays silent. */
+#if ( configENABLE_MPU == 1 )
+
+    /* No PRIVILEGED_FUNCTION here, for the reason given at vPortCleanUpTCB() above. */
+    void vApplicationInvalidSVCHook( uint8_t ucSVCNumber,
+                                     uint32_t ulPC );
 
 #endif
 

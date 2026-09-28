@@ -229,6 +229,14 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
    creating task's list into the new one in its creation call, beside the lineage stamp -- before the
    task is on a ready list, which a grant after `xTaskCreate*()` returns cannot guarantee on two cores.
    Depends on step 5 (the flag) and on the task lineage of step 2 (the same creation call).
+10. **Footprint and context-switch cost** — three independent pieces, MPU variant only.
+    `PendSV_Handler()` keeps the outgoing TCB in `r4` across `vTaskSwitchContext()` and branches past
+    the MPU programming when the same task comes back. `vPortSVCHandler_C()`'s `default:` branch
+    calls the weak `vApplicationInvalidSVCHook()`. `vSystemCallEnter()` clamps the diagnostic padding
+    by the distance between `pulSystemCallStack` and `pulSystemCallStackLimit` rather than by the
+    buffer length -- both are aligned inwards, so a clamp by the length would let the frame copy land
+    below the buffer. Also drops the MPU variant's `portSTACK_LIMIT_PADDING`, which no MPU build reads.
+    Depends on step 7 for the pointer pair.
 
 Fork tags are `<kernel version>_<fork revision>`; the kernel-pin move to V11.3.1 restarts the suffix.
 
