@@ -275,3 +275,15 @@ compiled standalone, so a change here is only verified by a full LTO build of th
   to re-apply on the next upstream sync.
 - Vendored code keeps FreeRTOS/Amazon formatting and C89-style comments — match the surrounding file.
 - Do not add a `.clang-format` to this repo.
+
+## Rules
+
+Flashing and testing on hardware must not be done by claude, it's always done manually by the user. Claude must never create commits automatically or on its own initiative; the only exception is an explicit request via the `commit-staged` skill (`/commit-staged`). Pushing, staging and unstaging are never allowed under any circumstances.
+
+When debugging, verify a hypothesis against actual traces/spectral data before implementing a fix; avoid invasive changes based on unconfirmed theories, and check for regressions (e.g., noise floor, selftests) after each fix.
+
+Do not add speculative assertions, static_asserts, or restrictive constraints (e.g., priority ordering) unless explicitly required by the spec or requested.
+
+Code comments and documentation describe **only the current state**. Never record history in them: no "until version x", "before xx.yy. this was …", "changed because of a bug on …", "as found in review X", "formerly", "no longer", "now" in the sense of "since the last change". The history belongs in git; a comment or doc explains what is and why, never what was.
+
+Dependencies point in one direction only: a consumer project knows this framework, never the other way round. Code, comments and documentation in this repository (and in its own submodules relative to their embedding repo) must never mention, reference or describe a project that embeds it — no consumer names, paths, symbols or use cases. When an example is needed, use `examples/` of this repository.
