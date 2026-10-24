@@ -66,7 +66,7 @@ target_compile_definitions(FreeRTOS-Kernel INTERFACE
 
 # LTO vs. inline assembly: the system call layer is reached only from naked __asm bodies --
 # mpu_wrappers_v2_asm.c branches to MPU_<API>Impl, portasm.c's SVC_Handler to vSystemCallEnter /
-# vSystemCallExit. GCC's LTO cannot see references made from assembly, so the linker plugin resolves
+# ulSystemCallExit. GCC's LTO cannot see references made from assembly, so the linker plugin resolves
 # those definitions as "defined in IR, referenced from IR only" and GCC is free to give them local
 # names. The functions survive; their symbols do not, and the link fails with "undefined reference"
 # plus "Unknown destination type (ARM/Thumb)" from every trampoline.
@@ -85,7 +85,7 @@ target_compile_definitions(FreeRTOS-Kernel INTERFACE
 # ((externally_visible)) would mean patching the vendored kernel's mpu_wrappers_v2.c.
 file(READ ${CMAKE_CURRENT_LIST_DIR}/non_secure/mpu_wrappers_v2_asm.c _mpu_wrappers_asm_source)
 string(REGEX MATCHALL "MPU_[A-Za-z0-9_]*Impl" _mpu_asm_referenced_symbols "${_mpu_wrappers_asm_source}")
-list(APPEND _mpu_asm_referenced_symbols vSystemCallEnter vSystemCallExit)
+list(APPEND _mpu_asm_referenced_symbols vSystemCallEnter ulSystemCallExit)
 list(REMOVE_DUPLICATES _mpu_asm_referenced_symbols)
 list(TRANSFORM _mpu_asm_referenced_symbols PREPEND "-Wl,-u,")
 target_link_options(FreeRTOS-Kernel INTERFACE ${_mpu_asm_referenced_symbols})

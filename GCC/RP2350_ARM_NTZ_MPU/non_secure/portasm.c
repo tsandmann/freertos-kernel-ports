@@ -616,7 +616,7 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             ".syntax unified                \n"
             ".extern vPortSVCHandler_C      \n"
             ".extern vSystemCallEnter       \n"
-            ".extern vSystemCallExit        \n"
+            ".extern ulSystemCallExit       \n"
             "                               \n"
             "tst lr, #4                     \n"
             "ite eq                         \n"
@@ -637,7 +637,8 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "                               \n"
             "syscall_exit:                  \n"
             "    mov r1, lr                 \n"
-            "    b vSystemCallExit          \n"
+            "    bl ulSystemCallExit        \n" /* RP2350 fork: returns the EXC_RETURN to use, */
+            "    bx r0                      \n" /* which may differ from lr -- see ulSystemCallExit(). */
             "                               \n"
             : /* No outputs. */
             /* The bound is portLAST_APP_SYSTEM_CALL + 1, so that the application 

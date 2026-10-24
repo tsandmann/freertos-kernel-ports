@@ -333,6 +333,17 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * up), clear during a kernel one. What xPortIsAuthorizedToAccessBufferFromWrapper() and, with the
  * access control list on, xPortIsAuthorizedToAccessKernelObject() decide by. */
     #define portTASK_IN_APP_SYSTEM_CALL_FLAG    ( 1UL << 2UL )
+/* RP2350 fork: the current system call was entered with an extended (FPU) exception frame. Recorded
+ * by vSystemCallEnter(), so that ulSystemCallExit() copies back the frame the call was entered with
+ * rather than the one the exit SVC stacked -- see there. */
+    #define portSYSTEM_CALL_EXTENDED_FRAME_FLAG    ( 1UL << 3UL )
+
+/* RP2350 fork: values of xMPU_SETTINGS.ulDeletePending. PENDING: a deleter waits for the task to
+ * leave its application system call, and vSystemCallEnter() parks the task instead of entering the
+ * next one. CLAIMED: one caller has taken the task's kernel object pool slot and deletes it; nobody
+ * else may. See MPU_xPortTaskDeleteSettled() in mpu_wrappers_v2_smp.c. */
+    #define portTASK_DELETE_PENDING             ( 1UL )
+    #define portTASK_DELETE_CLAIMED             ( 2UL )
 
 /* Size of an Access Control List (ACL) entry in bits. */
     #define portACL_ENTRY_SIZE_BITS             ( 32U )
@@ -380,7 +391,18 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
             xSYSTEM_CALL_STACK_INFO xSystemCallStackInfo;
             #if ( configENABLE_ACCESS_CONTROL_LIST == 1 )
                 uint32_t ulAccessControlList[ ( configPROTECTED_KERNEL_OBJECT_POOL_SIZE / portACL_ENTRY_SIZE_BITS ) + 1 ];
+
+/* Every task's settings on one list, linked in vPortStoreTaskMPUSettings()'s creation call and
+ * unlinked from portCLEAN_UP_TCB(). What vPortRevokeAccessToKernelObjectFromAllTasks() walks when a
+ * kernel object pool slot is freed: the kernel object pool cannot serve, because a task enters it only
+ * once its create call has returned, and it inherits its creator's list before that. */
+                struct MPU_SETTINGS * pxNextTaskSettings;
             #endif
+
+/* 0, portTASK_DELETE_PENDING or portTASK_DELETE_CLAIMED. A word of its own rather than a bit in
+ * ulTaskFlags, which the task itself rewrites on every system call: the deleter runs on the other
+ * core, and a read-modify-write of a shared word would lose one side's update. */
+            uint32_t ulDeletePending;
         #endif
     } xMPU_SETTINGS;
 
@@ -396,6 +418,23 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  */
     struct xMEMORY_REGION;
     void vPortGetCurrentTaskMPURegions( struct xMEMORY_REGION * pxRegions ) /* PRIVILEGED_FUNCTION */;
+
+    #if ( ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) )
+
+/**
+ * @brief Clear one kernel object's bit in the access control list of every task.
+ *
+ * For the moment its kernel object pool slot is freed: the slot is handed out again at once, and a
+ * bit left standing would grant the next object in it. Covers tasks still inside their create call,
+ * which the pool does not list yet. The caller holds a critical section across this and the free, so
+ * that no grant and no inheriting create lands in between -- vPortGrantAccessToKernelObject() and
+ * vPortStoreTaskMPUSettings() take one too.
+ *
+ * Privileged callers only.
+ */
+        void vPortRevokeAccessToKernelObjectFromAllTasks( int32_t lInternalIndexOfKernelObject ) /* PRIVILEGED_FUNCTION */;
+
+    #endif
 
 #endif /* configENABLE_MPU == 1 */
 /*-----------------------------------------------------------*/

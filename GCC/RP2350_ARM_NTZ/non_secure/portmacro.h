@@ -267,6 +267,21 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
     #define portRELEASE_TASK_LOCK( xCoreID )    vPortRecursiveLock( ( xCoreID ), 1, spin_lock_instance( configSMP_SPINLOCK_1 ), pdFALSE )
 #endif /* configNUMBER_OF_CORES == 1 */
 
+/*-----------------------------------------------------------*/
+
+/* Per-task cleanup: prvDeleteTCB() (tasks.c) calls portCLEAN_UP_TCB() as its first action, before it
+ * frees the stack and the TCB. A task deleted while it waits in an SDK pico_sync primitive still has
+ * its wait node linked -- on the stack about to be freed -- and may have a notify on its way to it;
+ * vPortSyncCleanUpTask() in port.c unlinks the node and waits for the notify. Taken as void * so that
+ * portmacro.h needs no kernel type. */
+#if ( configSUPPORT_PICO_SYNC_INTEROP == 1 )
+
+    void vPortSyncCleanUpTask( void * pxTCB );
+
+    #define portCLEAN_UP_TCB( pxTCB )    vPortSyncCleanUpTask( ( void * ) ( pxTCB ) )
+
+#endif
+
 /* *INDENT-OFF* */
 #ifdef __cplusplus
     }

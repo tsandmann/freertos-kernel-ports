@@ -288,7 +288,7 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
 
 /*-----------------------------------------------------------*/
 
-/* Per-task cleanup hook, MPU port only.
+/* Per-task cleanup hook.
  *
  * prvDeleteTCB() (tasks.c) calls portCLEAN_UP_TCB() as its very first action -- upstream's own
  * comment there says it is "used by ports/demos that want to allocate and clean RAM statically".
@@ -300,8 +300,8 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
  * where TCB_t is complete, and the FreeRTOS TLS array is the one per-task store that survives the
  * task's execution. Upstream's TriCore port reaches into the TCB the same way.
  *
- * Deliberately NOT defined in the non-MPU port: nothing there creates a restricted task, so the
- * hook would only cost a call per task deletion. See RP2350_ARM_NTZ_MPU/README.md. */
+ * The non-MPU port defines portCLEAN_UP_TCB() for the pico_sync cleanup alone and has no consumer
+ * hook: nothing there creates a restricted task. See RP2350_ARM_NTZ_MPU/README.md. */
 /* The port's own half of the cleanup, which is not the consumer's hook and must run whether or not
  * there is one: an unprivileged task owns a system call stack from the privileged heap (see
  * xSYSTEM_CALL_STACK_INFO in portmacrocommon.h) and this is where it goes back. Taken as void * so
@@ -319,6 +319,38 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
 
 #endif
 
+/* The pico_sync wait node of a task deleted while it waits sits on that task's stack -- inside an
+ * application system call, on its system call stack -- and a notify may be on its way to it.
+ * vPortSyncCleanUpTask() unlinks the node and waits for the notify, so it runs before either stack is
+ * freed -- and before the consumer hook, which may release the task stack itself. */
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) )
+
+    /* Takes the task's settings off the list a slot revocation walks (xMPU_SETTINGS in
+     * portmacrocommon.h) before the TCB that holds them is freed. No PRIVILEGED_FUNCTION here, for the
+     * reason given at vPortCleanUpTCB() below. */
+    void vPortUnlinkTaskSettings( void * pxTCB );
+
+    #define portUNLINK_TASK_SETTINGS( pxTCB )    vPortUnlinkTaskSettings( ( void * ) ( pxTCB ) )
+
+#else
+
+    #define portUNLINK_TASK_SETTINGS( pxTCB )    do {} while( 0 )
+
+#endif
+
+#if ( configSUPPORT_PICO_SYNC_INTEROP == 1 )
+
+    /* No PRIVILEGED_FUNCTION here, for the reason given at vPortCleanUpTCB() below. */
+    void vPortSyncCleanUpTask( void * pxTCB );
+
+    #define portSYNC_CLEAN_UP_TASK( pxTCB )    vPortSyncCleanUpTask( ( void * ) ( pxTCB ) )
+
+#else
+
+    #define portSYNC_CLEAN_UP_TASK( pxTCB )    do {} while( 0 )
+
+#endif
+
 #if ( ( configENABLE_MPU == 1 ) && defined( configNUM_THREAD_LOCAL_STORAGE_POINTERS ) && ( configNUM_THREAD_LOCAL_STORAGE_POINTERS > 0 ) )
 
     /* No PRIVILEGED_FUNCTION here: portmacro.h is parsed from portable.h, before mpu_wrappers.h has
@@ -327,6 +359,8 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
 
     #define portCLEAN_UP_TCB( pxTCB )                        \
     do {                                                     \
+        portSYNC_CLEAN_UP_TASK( pxTCB );                     \
+        portUNLINK_TASK_SETTINGS( pxTCB );                   \
         portFREE_SYSTEM_CALL_STACK( pxTCB );                 \
         vPortCleanUpTCB( ( pxTCB )->pvThreadLocalStoragePointers ); \
     } while( 0 )
@@ -338,7 +372,12 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
 #elif ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
 
     /* No consumer hook in this configuration, but the system call stack still has an owner. */
-    #define portCLEAN_UP_TCB( pxTCB )    portFREE_SYSTEM_CALL_STACK( pxTCB )
+    #define portCLEAN_UP_TCB( pxTCB )             \
+    do {                                          \
+        portSYNC_CLEAN_UP_TASK( pxTCB );          \
+        portUNLINK_TASK_SETTINGS( pxTCB );        \
+        portFREE_SYSTEM_CALL_STACK( pxTCB );      \
+    } while( 0 )
 
 #endif
 

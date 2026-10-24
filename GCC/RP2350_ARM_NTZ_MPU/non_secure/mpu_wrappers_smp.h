@@ -90,6 +90,42 @@
                                           const UBaseType_t uxArraySize,
                                           configRUN_TIME_COUNTER_TYPE * const pulTotalRunTime ) PRIVILEGED_FUNCTION;
 
+    #if ( INCLUDE_vTaskDelete == 1 )
+
+/**
+ * @brief Delete a task once it has left its application system call -- or after a bound.
+ *
+ * vTaskDelete() on a task that is inside an application system call cuts privileged work off
+ * halfway: a file operation whose worker still writes into the caller's buffers, a lock held on the
+ * caller's behalf, a session nobody closes. This marks the task first, so that it parks instead of
+ * entering its next application system call (vSystemCallEnter()), and waits up to @p xSettleTicks
+ * for the current one to end. Then -- or once the budget is spent, whatever the task is doing -- it
+ * deletes the task. The checks below and the claim on the task are made in one critical section,
+ * so of two callers that meet on one task exactly one deletes it, and a slot handed to a new task
+ * meanwhile is not mistaken for the old one.
+ *
+ * A privileged task never enters a system call through the SVC, so it is deleted at once -- unless
+ * the calling task is unprivileged, which is refused: an unprivileged task may be the recorded
+ * creator of a privileged one that privileged code made on its behalf, and must not end it.
+ *
+ * @param xTask External handle (kernel object pool index), as returned by the create wrappers.
+ * @param ulSerial Non-zero: the task must still have this creation serial.
+ * @param ulParentSerial Non-zero: the task must have been created by the task with this serial.
+ * @param xSettleTicks How long to wait for an application system call to end; 0 deletes at once.
+ *
+ * @return pdPASS if this call deleted the task; pdFAIL if there was no such task, it failed a check,
+ *         or another caller had already claimed it.
+ *
+ * @note Privileged task context only, with the scheduler running and not suspended: it blocks in
+ *       vTaskDelay() while it waits.
+ */
+        BaseType_t MPU_xPortTaskDeleteSettled( TaskHandle_t xTask,
+                                               uint32_t ulSerial,
+                                               uint32_t ulParentSerial,
+                                               TickType_t xSettleTicks ) PRIVILEGED_FUNCTION;
+
+    #endif /* INCLUDE_vTaskDelete */
+
     #if ( portKERNEL_OBJECT_POOL_STATS == 1 )
 
 /**

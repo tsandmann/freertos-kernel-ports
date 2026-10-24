@@ -57,6 +57,14 @@
  * xKernelObjectPool[].xInternalObjectHandle, which the timer-delete replacement and the pool
  * statistics at the end of this file rely on. Once upstream frees the slot only after the daemon
  * has run the delete, the replacement and its rename go.
+ *
+ * The same again for the four delete wrappers replaced below -- MPU_vTaskDelete(),
+ * MPU_vQueueDelete(), MPU_vEventGroupDelete(), MPU_vStreamBufferDelete() -- and for
+ * MPU_GetIndexForTaskHandle(), MPU_GetQueueHandleAtIndex(), MPU_GetEventGroupHandleAtIndex() and
+ * MPU_GetStreamBufferHandleAtIndex(): re-diff each replacement against its upstream model. All
+ * four exist because upstream frees a slot without clearing its bit in the access control lists of
+ * other tasks, and MPU_vTaskDelete() also because resolving, freeing and deleting are three separate
+ * steps there -- see prvPortReleaseIndex() and prvPortTaskTryClaim().
  */
 
 /* PORT_MPU_WRAPPERS_V2_SOURCE is the absolute path to the kernel's own mpu_wrappers_v2.c, handed
@@ -109,6 +117,13 @@
  * timer daemon has run the delete, see the replacement below. */
 #define MPU_xTimerDelete                        MPU_xTimerDeleteEager_
 
+/* And for the access control list and for an atomic task delete, see prvPortReleaseIndex() and
+ * prvPortTaskTryClaim() below. */
+#define MPU_vTaskDelete                         MPU_vTaskDeleteUnclaimed_
+#define MPU_vQueueDelete                        MPU_vQueueDeleteUnrevoked_
+#define MPU_vEventGroupDelete                   MPU_vEventGroupDeleteUnrevoked_
+#define MPU_vStreamBufferDelete                 MPU_vStreamBufferDeleteUnrevoked_
+
 /* And for the buffer check: the upstream wrappers alone use the variant that also accepts the calling
  * task's own system call stack during an application system call, see
  * xPortIsAuthorizedToAccessBufferFromWrapper() in port.c. Every other caller keeps the strict
@@ -123,6 +138,10 @@
 #undef MPU_uxTaskGetStackHighWaterMarkImpl
 #undef MPU_uxTaskGetStackHighWaterMark2Impl
 #undef MPU_xTimerDelete
+#undef MPU_vTaskDelete
+#undef MPU_vQueueDelete
+#undef MPU_vEventGroupDelete
+#undef MPU_vStreamBufferDelete
 #undef xPortIsAuthorizedToAccessBuffer
 
 /* Set portFORCE_TASK_PRIVILEGE to 0 in FreeRTOSConfig.h only if omitting portPRIVILEGE_BIT in a plain
@@ -180,6 +199,37 @@
         }
 
         return xInternalTaskHandle;
+    }
+
+/*-----------------------------------------------------------*/
+
+/**
+ * @brief Free a kernel object pool slot, and with it every task's right to the object that held it.
+ *
+ * Upstream's MPU_SetIndexFreeInKernelObjectPool() clears the slot and nothing else. The slot is handed
+ * out again by the next create, and a task whose access control list still has its bit would reach
+ * the new object -- whatever it is and whoever created it. So every path on which a slot that was
+ * ever handed out is freed comes through here: the four delete replacements below and the timer
+ * daemon's deferred free. What upstream frees on its own is only the slot of a create that failed,
+ * which never held a handle anyone could have been granted.
+ *
+ * Revocation and free share one critical section, and every write to an access control list takes
+ * one too (vPortGrantAccessToKernelObject(), the inheriting copy in vPortStoreTaskMPUSettings()), so
+ * no grant can land between the two and outlive the free.
+ */
+    static void prvPortReleaseIndex( int32_t lIndex ) PRIVILEGED_FUNCTION;
+
+    static void prvPortReleaseIndex( int32_t lIndex ) /* PRIVILEGED_FUNCTION */
+    {
+        taskENTER_CRITICAL();
+        {
+            #if ( configENABLE_ACCESS_CONTROL_LIST == 1 )
+                vPortRevokeAccessToKernelObjectFromAllTasks( lIndex );
+            #endif
+
+            MPU_SetIndexFreeInKernelObjectPool( lIndex );
+        }
+        taskEXIT_CRITICAL();
     }
 
 /*-----------------------------------------------------------*/
@@ -687,7 +737,7 @@
         {
             ( void ) pvUnused;
 
-            MPU_SetIndexFreeInKernelObjectPool( ( int32_t ) ulInternalIndex );
+            prvPortReleaseIndex( ( int32_t ) ulInternalIndex );
         }
 
 /*-----------------------------------------------------------*/
@@ -722,7 +772,7 @@
                                                     ( uint32_t ) CONVERT_TO_INTERNAL_INDEX( lIndex ),
                                                     xTicksToWait ) == pdFALSE )
                         {
-                            MPU_SetIndexFreeInKernelObjectPool( CONVERT_TO_INTERNAL_INDEX( lIndex ) );
+                            prvPortReleaseIndex( CONVERT_TO_INTERNAL_INDEX( lIndex ) );
                         }
                     }
                 }
@@ -732,6 +782,299 @@
         }
 
     #endif /* ( configUSE_TIMERS == 1 ) && ( INCLUDE_xTimerPendFunctionCall == 1 ) */
+/*-----------------------------------------------------------*/
+
+/* Delete replacements. Each releases its slot through prvPortReleaseIndex() instead of
+ * MPU_SetIndexFreeInKernelObjectPool(); the queue, event group and stream buffer ones are otherwise
+ * their upstream models. */
+
+    void MPU_vQueueDelete( QueueHandle_t xQueue ) PRIVILEGED_FUNCTION;
+
+/* Model: MPU_vQueueDelete() in mpu_wrappers_v2.c. Semaphores and mutexes are queues and come here
+ * too. */
+    void MPU_vQueueDelete( QueueHandle_t xQueue ) /* PRIVILEGED_FUNCTION */
+    {
+        QueueHandle_t xInternalQueueHandle = NULL;
+        int32_t lIndex;
+
+        lIndex = ( int32_t ) xQueue;
+
+        if( IS_EXTERNAL_INDEX_VALID( lIndex ) != pdFALSE )
+        {
+            xInternalQueueHandle = MPU_GetQueueHandleAtIndex( CONVERT_TO_INTERNAL_INDEX( lIndex ) );
+
+            if( xInternalQueueHandle != NULL )
+            {
+                vQueueDelete( xInternalQueueHandle );
+                prvPortReleaseIndex( CONVERT_TO_INTERNAL_INDEX( lIndex ) );
+            }
+        }
+    }
+
+/*-----------------------------------------------------------*/
+
+    #if ( configUSE_EVENT_GROUPS == 1 )
+
+        void MPU_vEventGroupDelete( EventGroupHandle_t xEventGroup ) PRIVILEGED_FUNCTION;
+
+/* Model: MPU_vEventGroupDelete() in mpu_wrappers_v2.c. */
+        void MPU_vEventGroupDelete( EventGroupHandle_t xEventGroup ) /* PRIVILEGED_FUNCTION */
+        {
+            EventGroupHandle_t xInternalEventGroupHandle = NULL;
+            int32_t lIndex;
+
+            lIndex = ( int32_t ) xEventGroup;
+
+            if( IS_EXTERNAL_INDEX_VALID( lIndex ) != pdFALSE )
+            {
+                xInternalEventGroupHandle = MPU_GetEventGroupHandleAtIndex( CONVERT_TO_INTERNAL_INDEX( lIndex ) );
+
+                if( xInternalEventGroupHandle != NULL )
+                {
+                    vEventGroupDelete( xInternalEventGroupHandle );
+                    prvPortReleaseIndex( CONVERT_TO_INTERNAL_INDEX( lIndex ) );
+                }
+            }
+        }
+
+    #endif /* configUSE_EVENT_GROUPS */
+/*-----------------------------------------------------------*/
+
+    #if ( configUSE_STREAM_BUFFERS == 1 )
+
+        void MPU_vStreamBufferDelete( StreamBufferHandle_t xStreamBuffer ) PRIVILEGED_FUNCTION;
+
+/* Model: MPU_vStreamBufferDelete() in mpu_wrappers_v2.c, with one deliberate deviation: the slot is
+ * released only if it holds a stream buffer. Upstream releases it whatever it holds, so a queue's or a
+ * task's index passed in here would free that object's slot while the object lives on. */
+        void MPU_vStreamBufferDelete( StreamBufferHandle_t xStreamBuffer ) /* PRIVILEGED_FUNCTION */
+        {
+            StreamBufferHandle_t xInternalStreamBufferHandle = NULL;
+            int32_t lIndex;
+
+            lIndex = ( int32_t ) xStreamBuffer;
+
+            if( IS_EXTERNAL_INDEX_VALID( lIndex ) != pdFALSE )
+            {
+                xInternalStreamBufferHandle = MPU_GetStreamBufferHandleAtIndex( CONVERT_TO_INTERNAL_INDEX( lIndex ) );
+
+                if( xInternalStreamBufferHandle != NULL )
+                {
+                    vStreamBufferDelete( xInternalStreamBufferHandle );
+                    prvPortReleaseIndex( CONVERT_TO_INTERNAL_INDEX( lIndex ) );
+                }
+            }
+        }
+
+    #endif /* configUSE_STREAM_BUFFERS */
+/*-----------------------------------------------------------*/
+
+    #if ( INCLUDE_vTaskDelete == 1 )
+
+/* Outcomes of prvPortTaskTryClaim(). */
+        #define portTASK_CLAIM_TAKEN      ( 0 )
+        #define portTASK_CLAIM_BUSY       ( 1 )
+        #define portTASK_CLAIM_REFUSED    ( 2 )
+
+/**
+ * @brief Take the right to delete a task, atomically with every check that decides it.
+ *
+ * Upstream's MPU_vTaskDelete() resolves the handle, frees the slot and deletes the task as three
+ * separate steps. Two callers that meet -- a parent deleting its child while the child deletes
+ * itself on the other core, a shutdown hard kill against a task's own epilogue -- can then both
+ * delete the same task, which unbalances the kernel's termination list, or one of them can free a
+ * slot that has meanwhile been handed to a new task. Here the slot is resolved, the task checked and
+ * the claim made in one critical section, and exactly one caller wins: the claim marks the task
+ * CLAIMED (xMPU_SETTINGS::ulDeletePending) and releases its slot, so a second caller finds either no
+ * task at the index or a claimed one.
+ *
+ * @param xTask External handle (kernel object pool index), as upstream's MPU_vTaskDelete() takes it.
+ * A privileged task is refused when the calling task is unprivileged, whatever the other checks say.
+ * An unprivileged task can be the creator of a privileged one -- privileged code on the far side of
+ * one of its application system calls created it on its behalf -- and the parent check alone would
+ * let it end privileged work halfway. Read from the task flags, so it does not depend on which
+ * caller passes which serial.
+ *
+ * @param ulParentSerial Non-zero: the task must have been created by the task with this serial.
+ * @param pulSerial In: non-zero means the task must have this serial -- a slot handed to a new task
+ *        since the caller looked fails it. Out: the task's serial.
+ * @param xWaitForAppSystemCall pdTRUE: do not claim a task that is inside an application system call;
+ *        mark it PENDING instead, which parks it at its next one (vSystemCallEnter()), and report BUSY.
+ *        The caller waits and asks again. A task never waits for itself.
+ * @param pxInternalTaskHandle Out, on TAKEN: the TCB to hand to vTaskDelete().
+ */
+        static BaseType_t prvPortTaskTryClaim( TaskHandle_t xTask,
+                                               uint32_t ulParentSerial,
+                                               uint32_t * pulSerial,
+                                               BaseType_t xWaitForAppSystemCall,
+                                               TaskHandle_t * pxInternalTaskHandle ) PRIVILEGED_FUNCTION;
+
+        static BaseType_t prvPortTaskTryClaim( TaskHandle_t xTask,
+                                               uint32_t ulParentSerial,
+                                               uint32_t * pulSerial,
+                                               BaseType_t xWaitForAppSystemCall,
+                                               TaskHandle_t * pxInternalTaskHandle ) /* PRIVILEGED_FUNCTION */
+        {
+            BaseType_t xResult = portTASK_CLAIM_REFUSED;
+            TaskHandle_t xInternalTaskHandle;
+            xMPU_SETTINGS * pxSettings;
+            int32_t lIndex;
+
+            lIndex = ( int32_t ) xTask;
+
+            if( IS_EXTERNAL_INDEX_VALID( lIndex ) != pdFALSE )
+            {
+                lIndex = CONVERT_TO_INTERNAL_INDEX( lIndex );
+
+                taskENTER_CRITICAL();
+                {
+                    xInternalTaskHandle = MPU_GetTaskHandleAtIndex( lIndex );
+
+                    if( xInternalTaskHandle != NULL )
+                    {
+                        pxSettings = xTaskGetMPUSettings( xInternalTaskHandle );
+
+                        if( ( pxSettings->ulDeletePending != portTASK_DELETE_CLAIMED ) &&
+                            ( ( ( pxSettings->ulTaskFlags & portTASK_IS_PRIVILEGED_FLAG ) == 0UL ) ||
+                              ( ( xTaskGetMPUSettings( NULL )->ulTaskFlags & portTASK_IS_PRIVILEGED_FLAG ) != 0UL ) ) &&
+                            ( ( ulParentSerial == 0UL ) || ( pxSettings->ulParentSerial == ulParentSerial ) ) &&
+                            ( ( *pulSerial == 0UL ) || ( pxSettings->ulTaskSerial == *pulSerial ) ) )
+                        {
+                            *pulSerial = pxSettings->ulTaskSerial;
+
+                            /* Published before the flag is read, against vSystemCallEnter(), which
+                             * publishes the flag before it reads this -- see there. */
+                            pxSettings->ulDeletePending = portTASK_DELETE_PENDING;
+                            __atomic_thread_fence( __ATOMIC_SEQ_CST );
+
+                            if( ( xWaitForAppSystemCall != pdFALSE ) &&
+                                ( xInternalTaskHandle != xTaskGetCurrentTaskHandle() ) &&
+                                ( ( pxSettings->ulTaskFlags & portTASK_IN_APP_SYSTEM_CALL_FLAG ) != 0UL ) )
+                            {
+                                xResult = portTASK_CLAIM_BUSY;
+                            }
+                            else
+                            {
+                                pxSettings->ulDeletePending = portTASK_DELETE_CLAIMED;
+                                prvPortReleaseIndex( lIndex );
+                                *pxInternalTaskHandle = xInternalTaskHandle;
+                                xResult = portTASK_CLAIM_TAKEN;
+                            }
+                        }
+                    }
+                }
+                taskEXIT_CRITICAL();
+            }
+
+            return xResult;
+        }
+
+/*-----------------------------------------------------------*/
+
+/* The NULL form of MPU_vTaskDelete(). The calling task claims itself like any other caller would --
+ * it may lose, to a deleter that claimed it first. Then that deleter is about to delete it, and
+ * deleting it here as well is exactly the double delete the claim exists to prevent, so the task
+ * waits for it instead. A task outside the kernel object pool (a kernel task nobody registered)
+ * claims itself without a slot to release. */
+        static void prvPortTaskDeleteSelf( void ) PRIVILEGED_FUNCTION;
+
+        static void prvPortTaskDeleteSelf( void ) /* PRIVILEGED_FUNCTION */
+        {
+            TaskHandle_t xInternalTaskHandle = xTaskGetCurrentTaskHandle();
+            xMPU_SETTINGS * pxSettings = xTaskGetMPUSettings( xInternalTaskHandle );
+            BaseType_t xClaimed = pdFALSE;
+            int32_t lIndex;
+
+            taskENTER_CRITICAL();
+            {
+                if( pxSettings->ulDeletePending != portTASK_DELETE_CLAIMED )
+                {
+                    pxSettings->ulDeletePending = portTASK_DELETE_CLAIMED;
+                    lIndex = MPU_GetIndexForTaskHandle( xInternalTaskHandle );
+
+                    if( lIndex != -1 )
+                    {
+                        prvPortReleaseIndex( lIndex );
+                    }
+
+                    xClaimed = pdTRUE;
+                }
+            }
+            taskEXIT_CRITICAL();
+
+            if( xClaimed == pdFALSE )
+            {
+                for( ; ; )
+                {
+                    #if ( INCLUDE_vTaskSuspend == 1 )
+                        vTaskSuspend( NULL );
+                    #else
+                        vTaskDelay( portMAX_DELAY );
+                    #endif
+                }
+            }
+
+            vTaskDelete( xInternalTaskHandle );
+        }
+
+/*-----------------------------------------------------------*/
+
+        void MPU_vTaskDelete( TaskHandle_t pxTaskToDelete ) PRIVILEGED_FUNCTION;
+
+/* Model: MPU_vTaskDelete() in mpu_wrappers_v2.c -- same handles accepted, same silence on a handle
+ * that names no task -- with the claim of prvPortTaskTryClaim() between lookup and delete. It does
+ * not wait for an application system call to end; MPU_xPortTaskDeleteSettled() is the form that
+ * does. */
+        void MPU_vTaskDelete( TaskHandle_t pxTaskToDelete ) /* PRIVILEGED_FUNCTION */
+        {
+            TaskHandle_t xInternalTaskHandle = NULL;
+            uint32_t ulSerial = 0UL;
+
+            if( pxTaskToDelete == NULL )
+            {
+                prvPortTaskDeleteSelf();
+            }
+            else if( prvPortTaskTryClaim( pxTaskToDelete, 0UL, &ulSerial, pdFALSE, &xInternalTaskHandle ) == portTASK_CLAIM_TAKEN )
+            {
+                vTaskDelete( xInternalTaskHandle );
+            }
+        }
+
+/*-----------------------------------------------------------*/
+
+/* See mpu_wrappers_smp.h. */
+        BaseType_t MPU_xPortTaskDeleteSettled( TaskHandle_t xTask,
+                                               uint32_t ulSerial,
+                                               uint32_t ulParentSerial,
+                                               TickType_t xSettleTicks ) /* PRIVILEGED_FUNCTION */
+        {
+            TaskHandle_t xInternalTaskHandle = NULL;
+            BaseType_t xResult;
+
+            xResult = prvPortTaskTryClaim( xTask, ulParentSerial, &ulSerial,
+                                           ( xSettleTicks > 0U ) ? pdTRUE : pdFALSE, &xInternalTaskHandle );
+
+            /* BUSY needs a non-zero budget, so this ends: the last round claims unconditionally. */
+            while( xResult == portTASK_CLAIM_BUSY )
+            {
+                vTaskDelay( 1 );
+                xSettleTicks--;
+
+                xResult = prvPortTaskTryClaim( xTask, ulParentSerial, &ulSerial,
+                                               ( xSettleTicks > 0U ) ? pdTRUE : pdFALSE, &xInternalTaskHandle );
+            }
+
+            if( xResult != portTASK_CLAIM_TAKEN )
+            {
+                return pdFAIL;
+            }
+
+            vTaskDelete( xInternalTaskHandle );
+
+            return pdPASS;
+        }
+
+    #endif /* INCLUDE_vTaskDelete */
 /*-----------------------------------------------------------*/
 
 /* Kernel object pool statistics, see portKERNEL_OBJECT_POOL_STATS in portmacro.h.

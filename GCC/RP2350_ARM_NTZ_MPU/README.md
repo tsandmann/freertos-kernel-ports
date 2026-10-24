@@ -32,7 +32,8 @@ What differs from the sibling port:
    `stack_macros.h` compiles the kernel's stack check out for every MPU port.
  * `portmacro.h`: `portSIO_BASE` -- the base address `portasm.c` reads the CPUID from. Defaults to
    the secure `SIO_BASE`; a Non-secure build would point it at `SIO_NONSEC_BASE`.
- * `portmacro.h` / `port.c`: `portCLEAN_UP_TCB()` -- **not** defined in the non-MPU port. It routes
+ * `portmacro.h` / `port.c`: `portCLEAN_UP_TCB()` -- the non-MPU port defines it only for the
+   pico_sync cleanup (`vPortSyncCleanUpTask()`), which runs here first as well. It routes
    `prvDeleteTCB()`'s first action to `vPortCleanUpTCB( pxTCB->pvThreadLocalStoragePointers )`, the
    one moment at which a task is provably gone (for a self-deleted task it runs in the idle task).
    `xTaskCreateRestricted()` -- the only entry point taking a `MemoryRegion_t` table, hence the only

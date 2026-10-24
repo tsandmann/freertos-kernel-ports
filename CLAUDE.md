@@ -20,7 +20,7 @@ carried along with upstream — do not touch it, and do not "fix" it while worki
 
 ## Local modifications (the reason this fork exists)
 
-Seven fixes on top of upstream, all in `GCC/RP2350_ARM_NTZ/non_secure/` (plus a README tweak).
+Eight fixes on top of upstream, all in `GCC/RP2350_ARM_NTZ/non_secure/` (plus a README tweak).
 
 1. **`freertos_sdk_config.h` — `extern "C"` guards.** The port declares its SDK-interop hooks
    (`ulPortLockGetCurrentOwnerId`, `xPortSyncInternalYieldUntilBefore`, …) without linkage guards.
@@ -51,9 +51,10 @@ Seven fixes on top of upstream, all in `GCC/RP2350_ARM_NTZ/non_secure/` (plus a 
    then waits — a notify landing in between has already bumped the counter, so
    `ulTaskNotifyTakeIndexed()` returns at once. Node lifetime is handled by copying the task handles
    out under the lock and notifying with it released (`prvPortSyncNotify()`): a notifier never
-   dereferences a node after publishing it, and a waiter always unlinks under the lock before
-   returning. Notifying with the lock released also keeps the *striped → SMP* lock ordering out of
-   the port, same reason as before.
+   dereferences a node after publishing it, and a waiter that returns unlinks under the lock first.
+   A waiter that is deleted while it waits never returns — fix 8 covers that case. Notifying with
+   the lock released also keeps the *striped → SMP* lock ordering out of the port, same reason as
+   before.
    The index is `configPICO_SYNC_NOTIFY_INDEX` (`rp2040_config.h`, defaults to the last array
    entry). **It must be free on every task**, since malloc and stdio can block in an SDK primitive —
    the consumer sets `configTASK_NOTIFICATION_ARRAY_ENTRIES` accordingly.
@@ -134,6 +135,20 @@ Seven fixes on top of upstream, all in `GCC/RP2350_ARM_NTZ/non_secure/` (plus a 
    call `portSUPPRESS_TICKS_AND_SLEEP()` from an idle hook — the kernel never enters the low-power
    path on its own.
 
+8. **`port.c` / `portmacro.h` — a task deleted inside a pico_sync wait.** Its wait node lies on the
+   stack the kernel is about to free, and a notifier may already hold its handle with the lock
+   released. `portCLEAN_UP_TCB()` — defined in this port for that alone — calls
+   `vPortSyncCleanUpTask()`, which unlinks the task's nodes from every non-empty wait list under
+   that list's lock and then waits until no notify pass is in flight
+   (`ulPortSyncNotifiesInFlight[]`, counted under the lock before a pass takes a node). Two details
+   keep that wait a short spin without deadlock: a pass delivers with **PendSV masked**
+   (`basepri_max` at `portMIN_INTERRUPT_PRIORITY`, nothing above it), so it cannot be switched out
+   between unlock and delivery; and it always notifies through **`vTaskNotifyGiveIndexedFromISR()`**,
+   whose critical section takes only the ISR lock — `xTaskNotifyGive()` would take the task lock that
+   `vTaskSuspendAll()` holds for the whole suspension on SMP, so a cleanup in a task that suspended
+   the scheduler would wait for a notifier waiting for it. A waiter that timed out but finds its node
+   taken collects the committed notification before it returns, so it cannot end a later wait.
+
 ## GCC/RP2350_ARM_NTZ_MPU — the MPU variant
 
 `GCC/RP2350_ARM_NTZ_MPU/` is a **fork** of `GCC/RP2350_ARM_NTZ/`, selected by the consumer's
@@ -176,7 +191,7 @@ privilege as well.
 
 The fork is a stack, and a rebase onto a newer upstream re-applies it in this order:
 
-1. `rp2350_ntz` — the seven fixes above, plain port only.
+1. `rp2350_ntz` — the eight fixes above, plain port only.
 2. The MPU variant: the `GCC/RP2350_ARM_NTZ_MPU` directory as a fork of the plain port, then the SMP
    wrappers, the application system calls, the region layout and the task lineage, each a commit of its
    own.
@@ -237,6 +252,17 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     buffer length -- both are aligned inwards, so a clamp by the length would let the frame copy land
     below the buffer. Also drops the MPU variant's `portSTACK_LIMIT_PADDING`, which no MPU build reads.
     Depends on step 7 for the pointer pair.
+11. **Deletion, slot reuse and the FPU frame at system call exit** — MPU variant, plus plain-port
+    fix 8 carried over. `mpu_wrappers_v2_smp.c` replaces upstream's `MPU_vTaskDelete()`,
+    `MPU_vQueueDelete()`, `MPU_vEventGroupDelete()` and `MPU_vStreamBufferDelete()`: every freed slot
+    goes through `prvPortReleaseIndex()`, which clears its bit in every task's access control list in
+    the same critical section, and a task delete claims the task atomically; an unprivileged deleter is
+    refused a privileged target, its own recorded child included. `MPU_xPortTaskDeleteSettled()`
+    waits for the task to leave its application system call first; `vSystemCallEnter()` parks a marked task
+    instead of entering the next one. `port.c` keeps every task's settings on a list
+    for the revocation walk, takes the critical section around every list write,  and `ulSystemCallExit()` 
+    copies back the frame size the call was entered with and drops the implementation's FP state when a call
+    entered without one. Depends on steps 5, 7 and 9.
 
 Fork tags are `<kernel version>_<fork revision>`; the kernel-pin move to V11.3.1 restarts the suffix.
 
@@ -286,7 +312,7 @@ compiled standalone, so a change here is only verified by a full LTO build of th
 
 ## Rules
 
-Flashing and testing on hardware must not be done by claude, it's always done manually by the user. Claude must never create commits automatically or on its own initiative; the only exception is an explicit request via the `commit-staged` skill (`/commit-staged`). Pushing, staging and unstaging are never allowed under any circumstances.
+Flashing and testing on hardware must not be done by claude, it's always done manually by the user. Claude must never create commits automatically or on its own initiative; the only exception is an explicit request via the `commit-staged` skill (`/commit-staged`). Pushing, staging, unstaging and stashing are never allowed under any circumstances.
 
 When debugging, verify a hypothesis against actual traces/spectral data before implementing a fix; avoid invasive changes based on unconfirmed theories, and check for regressions (e.g., noise floor, selftests) after each fix.
 
