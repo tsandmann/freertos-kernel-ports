@@ -241,6 +241,16 @@ Some additional `config` options are defined [here](include/rp2040_config.h) whi
   notification array and must not be used for anything else on a task that can block in an
   SDK synchronisation primitive — which in practice means any task, as `malloc` and stdio
   can reach one. Size `configTASK_NOTIFICATION_ARRAY_ENTRIES` accordingly
+- With `configPICO_ADDRESS_WAIT_NOTIFY_INDEX` defined (wrappers v2 and the access control list
+  required), the port provides an address wait: `vPortAddressWaitPrepare()`,
+  `xPortAddressWaitBlock()` and `uxPortAddressWake()` (`portmacrocommon.h`). A task records the
+  address it waits on in its own `xMPU_SETTINGS`, compares the value itself and sleeps on a direct
+  task notification at that index; a wake walks the list of every task's settings. No waiter list
+  and no node on any stack, so it serves privileged and unprivileged waiters alike, and the address
+  is never dereferenced. The index is reserved on every task like the `pico_sync` one and must
+  differ from it; set the `pico_sync` index explicitly then, since its default is the last entry. A
+  settle delete (`MPU_xPortTaskDeleteSettled()`) ends an address wait of its target, and a wake
+  skips a task already claimed for deletion
 - `xPortIsAuthorizedToAccessBuffer()` refuses a buffer of length 0 for an unprivileged task
   (`ulBufferLength - 1` wraps). Upstream behaviour; a system call that allows an empty transfer has
   to skip the check for it

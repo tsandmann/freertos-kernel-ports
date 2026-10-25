@@ -397,6 +397,14 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * kernel object pool slot is freed: the kernel object pool cannot serve, because a task enters it only
  * once its create call has returned, and it inherits its creator's list before that. */
                 struct MPU_SETTINGS * pxNextTaskSettings;
+
+                #ifdef configPICO_ADDRESS_WAIT_NOTIFY_INDEX
+
+/* The address this task waits on in vPortAddressWaitPrepare() / xPortAddressWaitBlock(), NULL when
+ * it waits on none. Written only by the task itself, read by uxPortAddressWake()'s walk of the list
+ * above -- both inside a critical section. Only ever compared, never dereferenced. */
+                    const void * pvAddressWait;
+                #endif
             #endif
 
 /* 0, portTASK_DELETE_PENDING or portTASK_DELETE_CLAIMED. A word of its own rather than a bit in
@@ -418,6 +426,42 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  */
     struct xMEMORY_REGION;
     void vPortGetCurrentTaskMPURegions( struct xMEMORY_REGION * pxRegions ) /* PRIVILEGED_FUNCTION */;
+
+    #if ( ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) && defined( configPICO_ADDRESS_WAIT_NOTIFY_INDEX ) )
+
+/**
+ * @brief Address wait, the sleeping half of a futex-style wait on an arbitrary address.
+ *
+ * A wait is three steps, and the middle one belongs to the caller: vPortAddressWaitPrepare(addr)
+ * records the address in the calling task's settings, the caller then loads the value it waits on
+ * and compares it with the one it last saw, and only if nothing changed does it call
+ * xPortAddressWaitBlock(). A uxPortAddressWake(addr) after the prepare is never lost: it leaves a
+ * notification on configPICO_ADDRESS_WAIT_NOTIFY_INDEX that ends the block at once. One before the
+ * prepare happened before the caller's load, so the compare already sees the change.
+ *
+ * The address is only compared, never dereferenced, here or anywhere in the port. What it points to
+ * and whether the caller may read it is the caller's business.
+ *
+ * A prepare not followed by a block -- the compare saw a change -- leaves the address recorded until
+ * the task's next prepare or block. A wake then reaches a task that does not wait; that costs a
+ * notification the next prepare discards, which is why there is no "wake one": it could pick exactly
+ * such a task and leave the real waiter asleep.
+ *
+ * Privileged callers only, task context; uxPortAddressWake() also from an ISR.
+ *
+ * @return xPortAddressWaitBlock(): pdTRUE if woken, pdFALSE on timeout. uxPortAddressWake(): the
+ *         number of tasks notified.
+ */
+        void vPortAddressWaitPrepare( const void * pvAddress ) /* PRIVILEGED_FUNCTION */;
+        BaseType_t xPortAddressWaitBlock( TickType_t xTicksToWait ) /* PRIVILEGED_FUNCTION */;
+        UBaseType_t uxPortAddressWake( const void * pvAddress ) /* PRIVILEGED_FUNCTION */;
+
+/* For the task delete claim in mpu_wrappers_v2_smp.c only: ends an address wait of xTask (an internal
+ * handle), so that a deleter waiting for it to leave its system call need not wait out the timeout. */
+        struct tskTaskControlBlock;
+        void vPortAddressWaitKick( struct tskTaskControlBlock * xTask ) /* PRIVILEGED_FUNCTION */;
+
+    #endif
 
     #if ( ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) )
 

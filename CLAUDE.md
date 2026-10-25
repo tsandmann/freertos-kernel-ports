@@ -263,6 +263,11 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     for the revocation walk, takes the critical section around every list write,  and `ulSystemCallExit()` 
     copies back the frame size the call was entered with and drops the implementation's FP state when a call
     entered without one. Depends on steps 5, 7 and 9.
+12. **Address wait** — MPU variant, opt-in through `configPICO_ADDRESS_WAIT_NOTIFY_INDEX`.
+    `xMPU_SETTINGS` gains `pvAddressWait`; `port.c` gains `vPortAddressWaitPrepare()`,
+    `xPortAddressWaitBlock()` and `uxPortAddressWake()`, a futex-style wait whose wake walks the
+    settings list of step 11 under the ISR lock and notifies through the FromISR variant on a
+    dedicated notification index.
 
 Fork tags are `<kernel version>_<fork revision>`; the kernel-pin move to V11.3.1 restarts the suffix.
 

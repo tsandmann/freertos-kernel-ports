@@ -952,6 +952,14 @@
                                 ( ( pxSettings->ulTaskFlags & portTASK_IN_APP_SYSTEM_CALL_FLAG ) != 0UL ) )
                             {
                                 xResult = portTASK_CLAIM_BUSY;
+
+                                #if ( ( configENABLE_ACCESS_CONTROL_LIST == 1 ) && defined( configPICO_ADDRESS_WAIT_NOTIFY_INDEX ) )
+                                {
+                                    /* A call that sleeps in an address wait would hold the deleter
+                                     * for its whole timeout; woken, it leaves the call and parks. */
+                                    vPortAddressWaitKick( xInternalTaskHandle );
+                                }
+                                #endif
                             }
                             else
                             {

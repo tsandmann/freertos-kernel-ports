@@ -3207,6 +3207,129 @@ BaseType_t xPortIsInsideInterrupt( void )
         }
         taskEXIT_CRITICAL_FROM_ISR( uxSavedInterruptStatus );
     }
+/*-----------------------------------------------------------*/
+
+    #ifdef configPICO_ADDRESS_WAIT_NOTIFY_INDEX
+
+        #if ( configUSE_TASK_NOTIFICATIONS != 1 )
+            #error "configPICO_ADDRESS_WAIT_NOTIFY_INDEX requires configUSE_TASK_NOTIFICATIONS"
+        #endif
+
+        #if ( configPICO_ADDRESS_WAIT_NOTIFY_INDEX >= configTASK_NOTIFICATION_ARRAY_ENTRIES )
+            #error "configPICO_ADDRESS_WAIT_NOTIFY_INDEX is outside configTASK_NOTIFICATION_ARRAY_ENTRIES"
+        #endif
+
+/* Not shared with the pico_sync interop: a pico_sync waiter that timed out with its node taken waits
+ * for exactly the one notification that is on its way (prvPortSyncWait()), and a wake from here
+ * would end that wait early and leave the real one to end a later wait. */
+        #if ( configSUPPORT_PICO_SYNC_INTEROP == 1 ) && ( configPICO_ADDRESS_WAIT_NOTIFY_INDEX == configPICO_SYNC_NOTIFY_INDEX )
+            #error "configPICO_ADDRESS_WAIT_NOTIFY_INDEX must differ from configPICO_SYNC_NOTIFY_INDEX"
+        #endif
+
+/* The TCB that holds pxSettings. xMPU_SETTINGS is the TCB's second member, right after the top of
+ * stack pointer -- tasks.c requires it, and the context switch code reads it at that offset too. */
+        static inline TaskHandle_t prvPortTaskOfSettings( xMPU_SETTINGS * pxSettings )
+        {
+            return ( TaskHandle_t ) ( ( uint8_t * ) pxSettings - sizeof( StackType_t * ) );
+        }
+/*-----------------------------------------------------------*/
+
+/* See portmacrocommon.h for the protocol. The notification is cleared and the address published in
+ * one critical section, which every wake walk excludes: a walk before it finds no address and
+ * happened before the caller's load, one after it leaves a notification that this clear can no
+ * longer take away. */
+        void vPortAddressWaitPrepare( const void * pvAddress ) PRIVILEGED_FUNCTION;
+
+        void vPortAddressWaitPrepare( const void * pvAddress ) /* PRIVILEGED_FUNCTION */
+        {
+            xMPU_SETTINGS * const pxSettings = xTaskGetMPUSettings( NULL );
+
+            taskENTER_CRITICAL();
+            {
+                ( void ) ulTaskNotifyValueClearIndexed( NULL, configPICO_ADDRESS_WAIT_NOTIFY_INDEX, ~0UL );
+                pxSettings->pvAddressWait = pvAddress;
+            }
+            taskEXIT_CRITICAL();
+        }
+/*-----------------------------------------------------------*/
+
+/* A notification left over by a walk that read the address just before it is cleared here ends the
+ * task's next block early, unless the prepare before it clears it first -- which it does. */
+        BaseType_t xPortAddressWaitBlock( TickType_t xTicksToWait ) PRIVILEGED_FUNCTION;
+
+        BaseType_t xPortAddressWaitBlock( TickType_t xTicksToWait ) /* PRIVILEGED_FUNCTION */
+        {
+            xMPU_SETTINGS * const pxSettings = xTaskGetMPUSettings( NULL );
+            UBaseType_t uxSavedInterruptStatus;
+            uint32_t ulNotified;
+
+            ulNotified = ulTaskNotifyTakeIndexed( configPICO_ADDRESS_WAIT_NOTIFY_INDEX, pdTRUE, xTicksToWait );
+
+            uxSavedInterruptStatus = taskENTER_CRITICAL_FROM_ISR();
+            {
+                pxSettings->pvAddressWait = NULL;
+            }
+            taskEXIT_CRITICAL_FROM_ISR( uxSavedInterruptStatus );
+
+            return ( ulNotified != 0UL ) ? pdTRUE : pdFALSE;
+        }
+/*-----------------------------------------------------------*/
+
+/* The settings list holds every task, so the walk needs no waiter list of its own and nothing on any
+ * stack. Its critical section is the one vPortUnlinkTaskSettings() takes before the TCB is freed, so
+ * a task found here is alive until its notification is delivered -- and delivered with the lock
+ * held, through the FromISR variant for the reason prvPortSyncNotify() gives: its critical section
+ * nests the ISR lock and never takes the task lock.
+ *
+ * A task claimed for deletion is skipped. vTaskDelete() takes a task off its lists without resetting
+ * its notification state, and a notify between that and portCLEAN_UP_TCB() would put a task that
+ * still reads "waiting" back onto a ready list. Every delete goes through the claim in
+ * mpu_wrappers_v2_smp.c, which marks the task CLAIMED inside this lock's critical section first. */
+        UBaseType_t uxPortAddressWake( const void * pvAddress ) PRIVILEGED_FUNCTION;
+
+        UBaseType_t uxPortAddressWake( const void * pvAddress ) /* PRIVILEGED_FUNCTION */
+        {
+            BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+            UBaseType_t uxSavedInterruptStatus;
+            UBaseType_t uxWoken = 0;
+            xMPU_SETTINGS * pxSettings;
+
+            uxSavedInterruptStatus = taskENTER_CRITICAL_FROM_ISR();
+            {
+                for( pxSettings = pxPortTaskSettingsList; pxSettings != NULL; pxSettings = pxSettings->pxNextTaskSettings )
+                {
+                    if( ( pxSettings->pvAddressWait == pvAddress ) &&
+                        ( pxSettings->ulDeletePending != portTASK_DELETE_CLAIMED ) )
+                    {
+                        vTaskNotifyGiveIndexedFromISR( prvPortTaskOfSettings( pxSettings ), configPICO_ADDRESS_WAIT_NOTIFY_INDEX,
+                                                       &xHigherPriorityTaskWoken );
+                        uxWoken++;
+                    }
+                }
+            }
+            taskEXIT_CRITICAL_FROM_ISR( uxSavedInterruptStatus );
+
+            portYIELD_FROM_ISR( xHigherPriorityTaskWoken );
+
+            return uxWoken;
+        }
+/*-----------------------------------------------------------*/
+
+/* See mpu_wrappers_v2_smp.c, prvPortTaskTryClaim(): called inside its critical section for a task
+ * marked PENDING that is still inside an application system call. If that call is an address wait,
+ * the notification ends it; the task re-checks its value outside the call, and its next system call
+ * -- the wait's next prepare, at the latest -- parks it for the deleter. */
+        void vPortAddressWaitKick( TaskHandle_t xTask ) PRIVILEGED_FUNCTION;
+
+        void vPortAddressWaitKick( TaskHandle_t xTask ) /* PRIVILEGED_FUNCTION */
+        {
+            if( xTaskGetMPUSettings( xTask )->pvAddressWait != NULL )
+            {
+                vTaskNotifyGiveIndexedFromISR( xTask, configPICO_ADDRESS_WAIT_NOTIFY_INDEX, NULL );
+            }
+        }
+
+    #endif /* configPICO_ADDRESS_WAIT_NOTIFY_INDEX */
 
 #endif /* #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) ) */
 /*-----------------------------------------------------------*/
