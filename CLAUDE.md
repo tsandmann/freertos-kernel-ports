@@ -265,9 +265,11 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     entered without one. Depends on steps 5, 7 and 9.
 12. **Address wait** — MPU variant, opt-in through `configPICO_ADDRESS_WAIT_NOTIFY_INDEX`.
     `xMPU_SETTINGS` gains `pvAddressWait`; `port.c` gains `vPortAddressWaitPrepare()`,
-    `xPortAddressWaitBlock()` and `uxPortAddressWake()`, a futex-style wait whose wake walks the
-    settings list of step 11 under the ISR lock and notifies through the FromISR variant on a
-    dedicated notification index.
+    `xPortAddressWaitBlock()` and `uxPortAddressWake()`, a futex-style wait that notifies through
+    the FromISR variant on a dedicated notification index. The tasks with an address recorded form a
+    list of their own; the wake walks only that list under the ISR lock, and returns
+    before the lock when it is empty -- a barrier and one load, safe because the prepare orders its
+    list entry before the caller's load of the value with a barrier of its own.
 
 Fork tags are `<kernel version>_<fork revision>`; the kernel-pin move to V11.3.1 restarts the suffix.
 

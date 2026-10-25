@@ -401,9 +401,14 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
                 #ifdef configPICO_ADDRESS_WAIT_NOTIFY_INDEX
 
 /* The address this task waits on in vPortAddressWaitPrepare() / xPortAddressWaitBlock(), NULL when
- * it waits on none. Written only by the task itself, read by uxPortAddressWake()'s walk of the list
- * above -- both inside a critical section. Only ever compared, never dereferenced. */
+ * it waits on none. Written only by the task itself, read by uxPortAddressWake()'s walk -- both
+ * inside a critical section. Only ever compared, never dereferenced. */
                     const void * pvAddressWait;
+
+/* The next task with an address recorded: the tasks whose pvAddressWait is not NULL form a list of
+ * their own, which is all uxPortAddressWake() walks. Linked by the prepare that sets the address,
+ * unlinked by the block that clears it and by portCLEAN_UP_TCB(). */
+                    struct MPU_SETTINGS * pxNextAddressWaiter;
                 #endif
             #endif
 
@@ -446,6 +451,13 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * the task's next prepare or block. A wake then reaches a task that does not wait; that costs a
  * notification the next prepare discards, which is why there is no "wake one": it could pick exactly
  * such a task and leave the real waiter asleep.
+ *
+ * A wake walks only the tasks that have an address recorded, and when there are none it returns
+ * without a critical section: a barrier, then one load of the list head. That is safe because each
+ * side stores before it loads -- the waker its value before the wake, the waiter its list entry
+ * (inside the prepare, followed by a barrier) before its own load of the value -- so a wake that
+ * finds the list empty happened before the waiter's load, which sees the change. @p pvAddress must
+ * not be NULL; NULL is what marks a task as waiting on nothing.
  *
  * Privileged callers only, task context; uxPortAddressWake() also from an ISR.
  *

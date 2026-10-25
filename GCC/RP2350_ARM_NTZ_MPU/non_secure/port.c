@@ -3176,8 +3176,40 @@ BaseType_t xPortIsInsideInterrupt( void )
     }
 /*-----------------------------------------------------------*/
 
+    #ifdef configPICO_ADDRESS_WAIT_NOTIFY_INDEX
+
+/* Head of the list of the tasks with an address recorded, see xMPU_SETTINGS::pxNextAddressWaiter.
+ * Changed only inside a critical section; uxPortAddressWake() also reads it without one, for its
+ * empty-list test. */
+        PRIVILEGED_DATA static xMPU_SETTINGS * volatile pxPortAddressWaiters = NULL;
+
+/* Take pxSettings off the waiter list if it is on it. Inside a critical section only. */
+        static void prvPortAddressWaiterUnlink( xMPU_SETTINGS * pxSettings ) PRIVILEGED_FUNCTION;
+
+        static void prvPortAddressWaiterUnlink( xMPU_SETTINGS * pxSettings ) /* PRIVILEGED_FUNCTION */
+        {
+            xMPU_SETTINGS * volatile * ppxLink;
+
+            if( pxSettings->pvAddressWait != NULL )
+            {
+                for( ppxLink = &pxPortAddressWaiters; *ppxLink != NULL; ppxLink = &( ( *ppxLink )->pxNextAddressWaiter ) )
+                {
+                    if( *ppxLink == pxSettings )
+                    {
+                        *ppxLink = pxSettings->pxNextAddressWaiter;
+                        break;
+                    }
+                }
+
+                pxSettings->pvAddressWait = NULL;
+            }
+        }
+
+    #endif /* configPICO_ADDRESS_WAIT_NOTIFY_INDEX */
+/*-----------------------------------------------------------*/
+
 /* Reached from portCLEAN_UP_TCB(), i.e. as prvDeleteTCB()'s first action, right before the TCB --
- * and the list node inside it -- is freed.
+ * and the list nodes inside it -- are freed.
  *
  * Only the ISR lock, not the task lock. Every other user of the list -- the link in
  * vPortStoreTaskMPUSettings(), the walk in vPortRevokeAccessToKernelObjectFromAllTasks() -- runs in
@@ -3204,6 +3236,13 @@ BaseType_t xPortIsInsideInterrupt( void )
                     break;
                 }
             }
+
+            #ifdef configPICO_ADDRESS_WAIT_NOTIFY_INDEX
+            {
+                /* A task deleted in an address wait, or after a prepare its compare made moot. */
+                prvPortAddressWaiterUnlink( pxSettings );
+            }
+            #endif
         }
         taskEXIT_CRITICAL_FROM_ISR( uxSavedInterruptStatus );
     }
@@ -3237,7 +3276,8 @@ BaseType_t xPortIsInsideInterrupt( void )
 /* See portmacrocommon.h for the protocol. The notification is cleared and the address published in
  * one critical section, which every wake walk excludes: a walk before it finds no address and
  * happened before the caller's load, one after it leaves a notification that this clear can no
- * longer take away. */
+ * longer take away. The barrier at the end orders the list entry before the caller's load, for the
+ * wake that tests the list head without the critical section. */
         void vPortAddressWaitPrepare( const void * pvAddress ) PRIVILEGED_FUNCTION;
 
         void vPortAddressWaitPrepare( const void * pvAddress ) /* PRIVILEGED_FUNCTION */
@@ -3247,7 +3287,15 @@ BaseType_t xPortIsInsideInterrupt( void )
             taskENTER_CRITICAL();
             {
                 ( void ) ulTaskNotifyValueClearIndexed( NULL, configPICO_ADDRESS_WAIT_NOTIFY_INDEX, ~0UL );
+
+                if( pxSettings->pvAddressWait == NULL )
+                {
+                    pxSettings->pxNextAddressWaiter = pxPortAddressWaiters;
+                    pxPortAddressWaiters = pxSettings;
+                }
+
                 pxSettings->pvAddressWait = pvAddress;
+                __asm volatile ( "dmb" ::: "memory" );
             }
             taskEXIT_CRITICAL();
         }
@@ -3267,7 +3315,7 @@ BaseType_t xPortIsInsideInterrupt( void )
 
             uxSavedInterruptStatus = taskENTER_CRITICAL_FROM_ISR();
             {
-                pxSettings->pvAddressWait = NULL;
+                prvPortAddressWaiterUnlink( pxSettings );
             }
             taskEXIT_CRITICAL_FROM_ISR( uxSavedInterruptStatus );
 
@@ -3275,11 +3323,13 @@ BaseType_t xPortIsInsideInterrupt( void )
         }
 /*-----------------------------------------------------------*/
 
-/* The settings list holds every task, so the walk needs no waiter list of its own and nothing on any
- * stack. Its critical section is the one vPortUnlinkTaskSettings() takes before the TCB is freed, so
- * a task found here is alive until its notification is delivered -- and delivered with the lock
- * held, through the FromISR variant for the reason prvPortSyncNotify() gives: its critical section
- * nests the ISR lock and never takes the task lock.
+/* The walk covers the waiter list only, whose nodes lie in the tasks' settings, never on a stack. An
+ * empty list ends the wake before the critical section: the barrier orders the caller's store of the
+ * value before the load of the head (portmacrocommon.h has the argument). The critical section is the
+ * one vPortUnlinkTaskSettings() takes before the TCB is freed, so a task found here is alive until
+ * its notification is delivered -- and delivered with the lock held, through the FromISR variant for
+ * the reason prvPortSyncNotify() gives: its critical section nests the ISR lock and never takes the
+ * task lock.
  *
  * A task claimed for deletion is skipped. vTaskDelete() takes a task off its lists without resetting
  * its notification state, and a notify between that and portCLEAN_UP_TCB() would put a task that
@@ -3294,9 +3344,16 @@ BaseType_t xPortIsInsideInterrupt( void )
             UBaseType_t uxWoken = 0;
             xMPU_SETTINGS * pxSettings;
 
+            __asm volatile ( "dmb" ::: "memory" );
+
+            if( pxPortAddressWaiters == NULL )
+            {
+                return 0;
+            }
+
             uxSavedInterruptStatus = taskENTER_CRITICAL_FROM_ISR();
             {
-                for( pxSettings = pxPortTaskSettingsList; pxSettings != NULL; pxSettings = pxSettings->pxNextTaskSettings )
+                for( pxSettings = pxPortAddressWaiters; pxSettings != NULL; pxSettings = pxSettings->pxNextAddressWaiter )
                 {
                     if( ( pxSettings->pvAddressWait == pvAddress ) &&
                         ( pxSettings->ulDeletePending != portTASK_DELETE_CLAIMED ) )
