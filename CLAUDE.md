@@ -152,7 +152,7 @@ Eight fixes on top of upstream, all in `GCC/RP2350_ARM_NTZ/non_secure/` (plus a 
 ## GCC/RP2350_ARM_NTZ_MPU — the MPU variant
 
 `GCC/RP2350_ARM_NTZ_MPU/` is a **fork** of `GCC/RP2350_ARM_NTZ/`, selected by the consumer's
-`-DPICO_FRTOS_MPU=ON`. The non-MPU port stays the default and is untouched by it; the price is that
+build configuration. The non-MPU port stays the default and is untouched by it; the price is that
 every future upstream merge has to be carried into both directories.
 
 The MPU code path itself was already present in the fork's ancestor -- it comes from upstream's
@@ -166,18 +166,16 @@ every handle-returning wrapper then yields NULL for such a task. `mpu_wrappers_v
 the upstream `mpu_wrappers_v2.c` (whose pool helpers are `static`) and appends the missing wrappers;
 `library.cmake` compiles it **instead of** the upstream file. That keeps
 `third_party/FreeRTOS-Kernel` bit-identical to its V11.3.1 tag -- it is a submodule on upstream
-FreeRTOS and cannot carry local commits. The full analysis is in that file's header comment and in
-`pico-frtos/docs/mpu-port.md` (section "Die SMP-Lücke in den v2-Wrappern"); it also names the gap
-still open for Stufe B (`xTaskCreateRestricted*AffinitySet`).
+FreeRTOS and cannot carry local commits. The full analysis is in that file's header comment.
 
-The same file carries the exports for privileged framework code that has to reach a kernel function
+The same file carries the exports for privileged consumer code that has to reach a kernel function
 the wrapper layer would otherwise answer wrongly: `MPU_xPortResolveTaskHandle()` and 
 `MPU_uxPortGetSystemState()`. Both validate nothing and neither is in a system call table; they live
 in privileged flash, so unprivileged code cannot execute them. `port.c`'s
 `vPortFreeSystemCallStack()` is privileged for the same reason, and unlike `vPortCleanUpTCB()` it is
 not a hook a consumer may override.
 
-A second Stufe-A-only lever lives in the same file: `portFORCE_TASK_PRIVILEGE` (default 1) makes the
+A second lever, for an MPU build in which every task is meant to stay privileged, lives in the same file: `portFORCE_TASK_PRIVILEGE` (default 1) makes the
 task-creation wrappers OR `portPRIVILEGE_BIT` into `uxPriority`. Neither the pico-sdk nor its vendored
 lwIP is MPU-aware, and they create tasks without the bit -- which `MPU_xTaskCreate()` rejects outright
 and `MPU_xTaskCreateStatic()` silently turns into an unprivileged task. "MPU on, every task
@@ -238,7 +236,7 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
    call. The plain port keeps the TCB address (it has no serial).
 9. **Access control list: application system calls and inheritance** — for consumers with
    `configENABLE_ACCESS_CONTROL_LIST = 1`. `xPortIsAuthorizedToAccessKernelObject()` also grants while
-   `portTASK_IN_APP_SYSTEM_CALL_FLAG` is set: framework code inside an application system call uses
+   `portTASK_IN_APP_SYSTEM_CALL_FLAG` is set: consumer code inside an application system call uses
    kernel objects of its own on the caller's behalf, and the list decides only where an unprivileged
    task picked the handle, i.e. in a kernel system call. `vPortStoreTaskMPUSettings()` copies the
    creating task's list into the new one in its creation call, beside the lineage stamp -- before the
@@ -275,6 +273,19 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     the MPU variant passes `xMPUSettings.ulTaskSerial`, the plain port 0, and the TLS argument is NULL
     without TLS slots. The plain port's macro becomes a sequence of the pico_sync cleanup and the hook,
     and gains the weak default and `portCLEAN_UP_TCB_HOOK`.
+14. **No delete inside an application system call** — MPU variant only. `MPU_xPortTaskDeleteSettled()`
+    never claims a task that is inside one: it marks it PENDING, kicks it every tick while it waits, and
+    returns `portTASK_DELETE_DEFERRED` once the budget is spent, leaving the mark. `ulSystemCallExit()`
+    parks a marked task as `vSystemCallEnter()` does -- the exit SVC's frame is pointed at
+    `prvPortParkTaskForDelete()` -- and the park deletes the task through `MPU_vTaskDelete(NULL)`
+    rather than waiting for a deleter that may have given up. The claim gains the outcome GONE, which
+    the settled delete reads as success after a BUSY round. The kick is `vPortTaskDeleteKick()` (address
+    wait and pico_sync notifications, replacing `vPortAddressWaitKick()`), plus `xTaskAbortDelay()`
+    under `vTaskSuspendAll()` -- not allowed in the claim's critical section on SMP -- for a task between
+    `xPortTaskEnterAbortableWait()` and `vPortTaskLeaveAbortableWait()`, the opt-in
+    `portTASK_WAIT_ABORTABLE_FLAG`; an abort makes any `portMAX_DELAY` wait return early, which code
+    outside such a bracket does not expect. Also `xPortTaskDeletePending()` and
+    `uxPortCountChildren()`. Depends on steps 11 and 12.
 
 Fork tags are `<kernel version>_<fork revision>`; the kernel-pin move to V11.3.1 restarts the suffix.
 
@@ -289,7 +300,7 @@ kernel ≥ V11.2.0 (SMP lock macros take `xCoreID`) and pico-sdk ≥ 2.0.0.
   `portGET_CORE_ID()` maps to `get_core_num()` when `configNUMBER_OF_CORES != 1`.
 - `non_secure/rp2040_config.h` — port-level knobs (`configSUPPORT_PICO_SYNC_INTEROP`,
   `configSUPPORT_PICO_TIME_INTEROP`, `configTICK_CORE`, `configSMP_SPINLOCK_0/1`,
-  `configUSE_DYNAMIC_EXCEPTION_HANDLERS`). Distinct from the app's `FreeRTOSConfig.h`.
+  `configUSE_DYNAMIC_EXCEPTION_HANDLERS`). Distinct from the consumer's `FreeRTOSConfig.h`.
 - `non_secure/freertos_sdk_config.h` — injected into every SDK TU; this is what makes SDK
   `pico_sync` primitives and `sleep_*` interoperate with FreeRTOS tasks.
 - `library.cmake` — defines the INTERFACE targets `FreeRTOS-Kernel-Core`, `FreeRTOS-Kernel`
@@ -304,8 +315,8 @@ kernel ≥ V11.2.0 (SMP lock macros take `xCoreID`) and pico-sdk ≥ 2.0.0.
 ### How the consumer wires it up
 
 Set `FREERTOS_KERNEL_PATH` and `FREERTOS_PORT_PATH` explicitly and call 
-`add_subdirectory(${FREERTOS_PORT_PATH} FreeRTOS-Kernel)`, then appends `FRAMEWORK_CONFIG_DIR` 
-to `FreeRTOS-Kernel`'s INTERFACE includes so every TU sees the app's `FreeRTOSConfig.h`. 
+`add_subdirectory(${FREERTOS_PORT_PATH} FreeRTOS-Kernel)`, then appends its config directory
+to `FreeRTOS-Kernel`'s INTERFACE includes so every TU sees the consumer's `FreeRTOSConfig.h`. 
 The port's own `FREERTOS_KERNEL_PATH` fallback (`${CMAKE_CURRENT_LIST_DIR}/../../../../..`) assumes 
 the port sits *inside* the kernel tree at `portable/ThirdParty/Community-Supported-Ports/` and is wrong
 for this layout — never rely on it. The bundled `pico_sdk_import.cmake` / `FreeRTOS_Kernel_import.cmake`
@@ -326,7 +337,7 @@ compiled standalone, so a change here is only verified by a full LTO build of th
 
 Flashing and testing on hardware must not be done by claude, it's always done manually by the user. Claude must never create commits automatically or on its own initiative; the only exception is an explicit request via the `commit-staged` skill (`/commit-staged`). Pushing, staging, unstaging and stashing are never allowed under any circumstances.
 
-When debugging, verify a hypothesis against actual traces/spectral data before implementing a fix; avoid invasive changes based on unconfirmed theories, and check for regressions (e.g., noise floor, selftests) after each fix.
+When debugging, verify a hypothesis against actual traces or measurements before implementing a fix; avoid invasive changes based on unconfirmed theories, and check for regressions (e.g., the consumer's build and test suite) after each fix.
 
 Do not add speculative assertions, static_asserts, or restrictive constraints (e.g., priority ordering) unless explicitly required by the spec or requested.
 

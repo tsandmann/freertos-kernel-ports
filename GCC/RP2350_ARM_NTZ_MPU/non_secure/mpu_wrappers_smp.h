@@ -93,16 +93,23 @@
     #if ( INCLUDE_vTaskDelete == 1 )
 
 /**
- * @brief Delete a task once it has left its application system call -- or after a bound.
+ * @brief Delete a task, but never inside an application system call.
  *
  * vTaskDelete() on a task that is inside an application system call cuts privileged work off
  * halfway: a file operation whose worker still writes into the caller's buffers, a lock held on the
- * caller's behalf, a session nobody closes. This marks the task first, so that it parks instead of
- * entering its next application system call (vSystemCallEnter()), and waits up to @p xSettleTicks
- * for the current one to end. Then -- or once the budget is spent, whatever the task is doing -- it
- * deletes the task. The checks below and the claim on the task are made in one critical section,
- * so of two callers that meet on one task exactly one deletes it, and a slot handed to a new task
- * meanwhile is not mistaken for the old one.
+ * caller's behalf, a session nobody closes. This marks the task instead (PENDING), and the mark parks
+ * it where the call ends (ulSystemCallExit()) or where its next one would begin (vSystemCallEnter());
+ * a parked task deletes itself. A task outside any application system call is deleted at once. The
+ * checks below and the claim on the task are made in one critical section, so of two callers that
+ * meet on one task exactly one deletes it, and a slot handed to a new task meanwhile is not mistaken
+ * for the old one.
+ *
+ * While it waits, up to @p xSettleTicks, the call kicks the task every tick: an address wait and a
+ * pico_sync wait get a notification (vPortTaskDeleteKick()), and a wait between
+ * xPortTaskEnterAbortableWait() and vPortTaskLeaveAbortableWait() is ended with xTaskAbortDelay().
+ * Other waits are left alone -- code outside such a bracket may rely on a portMAX_DELAY wait
+ * returning only with success -- so a call that blocks there keeps the task until it returns by
+ * itself. Once the budget is spent the call gives up and reports that; the mark stays.
  *
  * A privileged task never enters a system call through the SVC, so it is deleted at once -- unless
  * the calling task is unprivileged, which is refused: an unprivileged task may be the recorded
@@ -111,10 +118,12 @@
  * @param xTask External handle (kernel object pool index), as returned by the create wrappers.
  * @param ulSerial Non-zero: the task must still have this creation serial.
  * @param ulParentSerial Non-zero: the task must have been created by the task with this serial.
- * @param xSettleTicks How long to wait for an application system call to end; 0 deletes at once.
+ * @param xSettleTicks How long to wait for an application system call to end; 0 does not wait.
  *
- * @return pdPASS if this call deleted the task; pdFAIL if there was no such task, it failed a check,
- *         or another caller had already claimed it.
+ * @return pdPASS if the task is deleted -- by this call, or by itself after this call marked it;
+ *         portTASK_DELETE_DEFERRED if it is still inside its call when the budget is spent, and
+ *         deletes itself once the call ends; pdFAIL if there was no such task, it failed a check, or
+ *         another caller had already claimed it.
  *
  * @note Privileged task context only, with the scheduler running and not suspended: it blocks in
  *       vTaskDelay() while it waits.

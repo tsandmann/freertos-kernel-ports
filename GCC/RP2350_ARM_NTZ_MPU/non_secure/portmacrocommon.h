@@ -337,13 +337,23 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * by vSystemCallEnter(), so that ulSystemCallExit() copies back the frame the call was entered with
  * rather than the one the exit SVC stacked -- see there. */
     #define portSYSTEM_CALL_EXTENDED_FRAME_FLAG    ( 1UL << 3UL )
+/* RP2350 fork: the task waits at a point that handles an aborted wait, between
+ * xPortTaskEnterAbortableWait() and vPortTaskLeaveAbortableWait(). Only then does a deleter end its
+ * wait with xTaskAbortDelay(); see MPU_xPortTaskDeleteSettled() in mpu_wrappers_v2_smp.c. Written by
+ * the task alone, in thread mode -- the deleter only reads it. */
+    #define portTASK_WAIT_ABORTABLE_FLAG           ( 1UL << 4UL )
 
-/* RP2350 fork: values of xMPU_SETTINGS.ulDeletePending. PENDING: a deleter waits for the task to
- * leave its application system call, and vSystemCallEnter() parks the task instead of entering the
- * next one. CLAIMED: one caller has taken the task's kernel object pool slot and deletes it; nobody
- * else may. See MPU_xPortTaskDeleteSettled() in mpu_wrappers_v2_smp.c. */
+/* RP2350 fork: values of xMPU_SETTINGS.ulDeletePending. PENDING: a deleter has asked for the task
+ * while it was inside an application system call; vSystemCallEnter() parks it instead of entering
+ * the next one, ulSystemCallExit() parks it instead of returning from the current one, and the parked
+ * task deletes itself. CLAIMED: one caller has taken the task's kernel object pool slot and deletes
+ * it; nobody else may. See MPU_xPortTaskDeleteSettled() in mpu_wrappers_v2_smp.c. */
     #define portTASK_DELETE_PENDING             ( 1UL )
     #define portTASK_DELETE_CLAIMED             ( 2UL )
+
+/* RP2350 fork: what MPU_xPortTaskDeleteSettled() returns, beside pdPASS and pdFAIL, for a task that
+ * is still inside its application system call and deletes itself when that call ends. */
+    #define portTASK_DELETE_DEFERRED            ( 2 )
 
 /* Size of an Access Control List (ACL) entry in bits. */
     #define portACL_ENTRY_SIZE_BITS             ( 32U )
@@ -468,10 +478,48 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
         BaseType_t xPortAddressWaitBlock( TickType_t xTicksToWait ) /* PRIVILEGED_FUNCTION */;
         UBaseType_t uxPortAddressWake( const void * pvAddress ) /* PRIVILEGED_FUNCTION */;
 
-/* For the task delete claim in mpu_wrappers_v2_smp.c only: ends an address wait of xTask (an internal
- * handle), so that a deleter waiting for it to leave its system call need not wait out the timeout. */
+    #endif
+
+    #if ( configUSE_MPU_WRAPPERS_V1 == 0 )
+
+/* For the task delete claim in mpu_wrappers_v2_smp.c only, inside its critical section: wakes an
+ * address wait and a pico_sync wait of xTask (an internal handle), so that a task a deleter waits for
+ * leaves its application system call without waiting out the timeout. Both waits allow a spurious
+ * return, and both notifications are counted, so one given before the task blocks is not lost. */
         struct tskTaskControlBlock;
-        void vPortAddressWaitKick( struct tskTaskControlBlock * xTask ) /* PRIVILEGED_FUNCTION */;
+        void vPortTaskDeleteKick( struct tskTaskControlBlock * xTask ) /* PRIVILEGED_FUNCTION */;
+
+/**
+ * @brief Whether a deleter has asked for the calling task (xMPU_SETTINGS::ulDeletePending non-zero).
+ *
+ * For a wait inside an application system call that should give up rather than keep the deleter
+ * waiting: the call returns, and ulSystemCallExit() parks the task.
+ *
+ * Privileged callers only.
+ */
+        BaseType_t xPortTaskDeletePending( void ) /* PRIVILEGED_FUNCTION */;
+
+/**
+ * @brief Bracket a wait that handles being aborted: between these two, a deleter ends the calling
+ * task's blocked state with xTaskAbortDelay() instead of only waiting for it.
+ *
+ * Every kernel wait of the task in between may then return early -- a receive with nothing, a take
+ * that failed, a delay cut short, portMAX_DELAY included. That is why the bracket is opt-in: code
+ * that treats a portMAX_DELAY wait as one that can only succeed must never run inside it. The wait
+ * that sees the early return asks xPortTaskDeletePending() and gives up.
+ *
+ * The enter publishes the flag before it reads ulDeletePending, the deleter publishes
+ * ulDeletePending before it reads the flag, each with a full barrier: either the enter returns
+ * pdFALSE, or the deleter sees the flag. A kick that lands before the task has blocked is lost, so
+ * the deleter repeats it every tick while it waits.
+ *
+ * @return xPortTaskEnterAbortableWait(): pdFALSE when a delete is already pending -- the flag is not
+ *         set then, and the caller gives up without waiting.
+ *
+ * Privileged callers only, task context, not nested.
+ */
+        BaseType_t xPortTaskEnterAbortableWait( void ) /* PRIVILEGED_FUNCTION */;
+        void vPortTaskLeaveAbortableWait( void ) /* PRIVILEGED_FUNCTION */;
 
     #endif
 
@@ -489,6 +537,17 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * Privileged callers only.
  */
         void vPortRevokeAccessToKernelObjectFromAllTasks( int32_t lInternalIndexOfKernelObject ) /* PRIVILEGED_FUNCTION */;
+
+/**
+ * @brief The number of tasks whose recorded creator has serial @p ulParentSerial.
+ *
+ * Counts every task from its creation call until its control block is freed, deleted tasks the idle
+ * task has not cleaned up yet included. One walk of the task list in a critical section, so it is
+ * meant for a create path, not for a loop.
+ *
+ * Privileged callers only.
+ */
+        UBaseType_t uxPortCountChildren( uint32_t ulParentSerial ) /* PRIVILEGED_FUNCTION */;
 
     #endif
 

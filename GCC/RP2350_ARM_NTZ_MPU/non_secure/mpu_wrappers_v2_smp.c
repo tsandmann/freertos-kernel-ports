@@ -871,10 +871,12 @@
 
     #if ( INCLUDE_vTaskDelete == 1 )
 
-/* Outcomes of prvPortTaskTryClaim(). */
+/* Outcomes of prvPortTaskTryClaim(). GONE: no task at the index any more, a later task in its slot,
+ * or the task already claimed -- in each case the task asked for is on its way out or deleted. */
         #define portTASK_CLAIM_TAKEN      ( 0 )
         #define portTASK_CLAIM_BUSY       ( 1 )
         #define portTASK_CLAIM_REFUSED    ( 2 )
+        #define portTASK_CLAIM_GONE       ( 3 )
 
 /**
  * @brief Take the right to delete a task, atomically with every check that decides it.
@@ -899,8 +901,10 @@
  * @param pulSerial In: non-zero means the task must have this serial -- a slot handed to a new task
  *        since the caller looked fails it. Out: the task's serial.
  * @param xWaitForAppSystemCall pdTRUE: do not claim a task that is inside an application system call;
- *        mark it PENDING instead, which parks it at its next one (vSystemCallEnter()), and report BUSY.
- *        The caller waits and asks again. A task never waits for itself.
+ *        mark it PENDING instead, kick it (vPortTaskDeleteKick()) and report BUSY. The mark parks it
+ *        when that call ends (ulSystemCallExit()) or the next one begins (vSystemCallEnter()), and
+ *        the parked task deletes itself. The caller may wait and ask again. A task never waits for
+ *        itself.
  * @param pxInternalTaskHandle Out, on TAKEN: the TCB to hand to vTaskDelete().
  */
         static BaseType_t prvPortTaskTryClaim( TaskHandle_t xTask,
@@ -930,15 +934,22 @@
                 {
                     xInternalTaskHandle = MPU_GetTaskHandleAtIndex( lIndex );
 
-                    if( xInternalTaskHandle != NULL )
+                    if( xInternalTaskHandle == NULL )
+                    {
+                        xResult = portTASK_CLAIM_GONE;
+                    }
+                    else
                     {
                         pxSettings = xTaskGetMPUSettings( xInternalTaskHandle );
 
-                        if( ( pxSettings->ulDeletePending != portTASK_DELETE_CLAIMED ) &&
-                            ( ( ( pxSettings->ulTaskFlags & portTASK_IS_PRIVILEGED_FLAG ) == 0UL ) ||
-                              ( ( xTaskGetMPUSettings( NULL )->ulTaskFlags & portTASK_IS_PRIVILEGED_FLAG ) != 0UL ) ) &&
-                            ( ( ulParentSerial == 0UL ) || ( pxSettings->ulParentSerial == ulParentSerial ) ) &&
-                            ( ( *pulSerial == 0UL ) || ( pxSettings->ulTaskSerial == *pulSerial ) ) )
+                        if( ( pxSettings->ulDeletePending == portTASK_DELETE_CLAIMED ) ||
+                            ( ( *pulSerial != 0UL ) && ( pxSettings->ulTaskSerial != *pulSerial ) ) )
+                        {
+                            xResult = portTASK_CLAIM_GONE;
+                        }
+                        else if( ( ( ( pxSettings->ulTaskFlags & portTASK_IS_PRIVILEGED_FLAG ) == 0UL ) ||
+                                   ( ( xTaskGetMPUSettings( NULL )->ulTaskFlags & portTASK_IS_PRIVILEGED_FLAG ) != 0UL ) ) &&
+                                 ( ( ulParentSerial == 0UL ) || ( pxSettings->ulParentSerial == ulParentSerial ) ) )
                         {
                             *pulSerial = pxSettings->ulTaskSerial;
 
@@ -953,13 +964,10 @@
                             {
                                 xResult = portTASK_CLAIM_BUSY;
 
-                                #if ( ( configENABLE_ACCESS_CONTROL_LIST == 1 ) && defined( configPICO_ADDRESS_WAIT_NOTIFY_INDEX ) )
-                                {
-                                    /* A call that sleeps in an address wait would hold the deleter
-                                     * for its whole timeout; woken, it leaves the call and parks. */
-                                    vPortAddressWaitKick( xInternalTaskHandle );
-                                }
-                                #endif
+                                /* A call that sleeps in an address wait or a pico_sync wait would
+                                 * hold the deleter for its whole timeout; woken, it re-checks, and
+                                 * the waits that look at the mark give up and leave the call. */
+                                vPortTaskDeleteKick( xInternalTaskHandle );
                             }
                             else
                             {
@@ -1050,36 +1058,99 @@
 
 /*-----------------------------------------------------------*/
 
-/* See mpu_wrappers_smp.h. */
+/* End the blocked state of a task the claim reported BUSY, if it waits where an abort is handled
+ * (portTASK_WAIT_ABORTABLE_FLAG). xTaskAbortDelay() suspends the scheduler, which SMP does not allow
+ * inside a critical section, so it cannot run in the claim; the task is looked up again here instead,
+ * with the scheduler suspended. That holds the task lock, which every claim and the critical section
+ * of every delete take as well: a task found unclaimed under it stays alive until the abort is done.
+ * xTask has passed the claim's index check. */
+        static void prvPortTaskAbortWait( TaskHandle_t xTask,
+                                          uint32_t ulSerial ) PRIVILEGED_FUNCTION;
+
+        static void prvPortTaskAbortWait( TaskHandle_t xTask,
+                                          uint32_t ulSerial ) /* PRIVILEGED_FUNCTION */
+        {
+            #if ( INCLUDE_xTaskAbortDelay == 1 )
+            TaskHandle_t xInternalTaskHandle;
+            const xMPU_SETTINGS * pxSettings;
+
+            vTaskSuspendAll();
+            {
+                xInternalTaskHandle = MPU_GetTaskHandleAtIndex( CONVERT_TO_INTERNAL_INDEX( ( int32_t ) xTask ) );
+
+                if( xInternalTaskHandle != NULL )
+                {
+                    pxSettings = xTaskGetMPUSettings( xInternalTaskHandle );
+
+                    if( ( pxSettings->ulTaskSerial == ulSerial ) &&
+                        ( pxSettings->ulDeletePending == portTASK_DELETE_PENDING ) &&
+                        ( ( pxSettings->ulTaskFlags & portTASK_WAIT_ABORTABLE_FLAG ) != 0UL ) )
+                    {
+                        ( void ) xTaskAbortDelay( xInternalTaskHandle );
+                    }
+                }
+            }
+            ( void ) xTaskResumeAll();
+            #else /* INCLUDE_xTaskAbortDelay */
+            /* Without xTaskAbortDelay() an abortable wait ends only when it would have anyway. */
+            ( void ) xTask;
+            ( void ) ulSerial;
+            #endif /* INCLUDE_xTaskAbortDelay */
+        }
+
+/*-----------------------------------------------------------*/
+
+/* See mpu_wrappers_smp.h. Every round kicks the task again -- in the claim, and here through
+ * prvPortTaskAbortWait() -- because a kick that lands before the task has blocked is lost. */
         BaseType_t MPU_xPortTaskDeleteSettled( TaskHandle_t xTask,
                                                uint32_t ulSerial,
                                                uint32_t ulParentSerial,
                                                TickType_t xSettleTicks ) /* PRIVILEGED_FUNCTION */
         {
             TaskHandle_t xInternalTaskHandle = NULL;
+            BaseType_t xWasBusy = pdFALSE;
             BaseType_t xResult;
 
-            xResult = prvPortTaskTryClaim( xTask, ulParentSerial, &ulSerial,
-                                           ( xSettleTicks > 0U ) ? pdTRUE : pdFALSE, &xInternalTaskHandle );
+            xResult = prvPortTaskTryClaim( xTask, ulParentSerial, &ulSerial, pdTRUE, &xInternalTaskHandle );
 
-            /* BUSY needs a non-zero budget, so this ends: the last round claims unconditionally. */
             while( xResult == portTASK_CLAIM_BUSY )
             {
+                xWasBusy = pdTRUE;
+
+                /* Before the budget test, so that a call with no budget still ends an abortable
+                 * wait and the task leaves its call on its own. */
+                prvPortTaskAbortWait( xTask, ulSerial );
+
+                if( xSettleTicks == 0U )
+                {
+                    /* Still inside its call. The mark stays: the task parks and deletes itself when
+                     * the call ends. */
+                    return portTASK_DELETE_DEFERRED;
+                }
+
                 vTaskDelay( 1 );
                 xSettleTicks--;
 
-                xResult = prvPortTaskTryClaim( xTask, ulParentSerial, &ulSerial,
-                                               ( xSettleTicks > 0U ) ? pdTRUE : pdFALSE, &xInternalTaskHandle );
+                xResult = prvPortTaskTryClaim( xTask, ulParentSerial, &ulSerial, pdTRUE, &xInternalTaskHandle );
             }
 
-            if( xResult != portTASK_CLAIM_TAKEN )
+            if( xResult == portTASK_CLAIM_TAKEN )
             {
-                return pdFAIL;
+                vTaskDelete( xInternalTaskHandle );
+
+                return pdPASS;
             }
 
-            vTaskDelete( xInternalTaskHandle );
+            /* Gone after BUSY: the task left its call, parked and deleted itself, because this call
+             * marked it -- or another deleter claimed it meanwhile. Either way it is on its way out,
+             * which is what was asked for. The serial was pinned by the first round, so a later task
+             * in the slot reads as gone too, never as the one to delete. */
+            if( ( xResult == portTASK_CLAIM_GONE ) && ( xWasBusy != pdFALSE ) )
+            {
+                return pdPASS;
+            }
 
-            return pdPASS;
+            return pdFAIL;
         }
 
     #endif /* INCLUDE_vTaskDelete */

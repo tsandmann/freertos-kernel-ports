@@ -564,7 +564,8 @@ portDONT_DISCARD void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) PRIV
 
 /**
  * @brief Where vSystemCallEnter() sends a task marked for deletion instead of into its next
- * application system call. Never returns.
+ * application system call, and ulSystemCallExit() instead of back out of its current one. Deletes
+ * the task; never returns.
  */
     static void prvPortParkTaskForDelete( void ) PRIVILEGED_FUNCTION;
 
@@ -1643,19 +1644,17 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
 
-/* Runs like a system call implementation -- privileged, on the task's system call stack -- and waits
- * there for the deleter, which deletes a parked task outright: it is in no application system call,
- * so there is nothing to wait for. The loop only guards against a vTaskResume() from elsewhere. */
+/* The replacement in mpu_wrappers_v2_smp.c, whose NULL form is the claiming self-delete. */
+    void MPU_vTaskDelete( TaskHandle_t xTaskToDelete ) PRIVILEGED_FUNCTION;
+
+/* Runs like a system call implementation -- privileged, on the task's system call stack -- and
+ * deletes the task. It claims itself like any deleter would; if a deleter claimed it first, it waits
+ * for that one instead (prvPortTaskDeleteSelf() in mpu_wrappers_v2_smp.c). Deleting rather than
+ * waiting is what keeps the task from outliving a deleter that stopped waiting for it
+ * (MPU_xPortTaskDeleteSettled() returning portTASK_DELETE_DEFERRED): nobody else comes back for it. */
     static void prvPortParkTaskForDelete( void ) /* PRIVILEGED_FUNCTION */
     {
-        for( ; ; )
-        {
-            #if ( INCLUDE_vTaskSuspend == 1 )
-                vTaskSuspend( NULL );
-            #else
-                vTaskDelay( portMAX_DELAY );
-            #endif
-        }
+        MPU_vTaskDelete( NULL );
     }
 
 #endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
@@ -1707,6 +1706,22 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
             ( ulSystemCallLocation <= ( uint32_t ) __privileged_functions_end__ ) &&
             ( pxMpuSettings->xSystemCallStackInfo.pulTaskStack != NULL ) )
         {
+            /* RP2350 fork: a task a deleter has asked for does not go back to its caller. The frame
+             * the exit SVC stacked on the system call stack is pointed at prvPortParkTaskForDelete()
+             * instead, which then runs where the implementation ran -- privileged, on the system call
+             * stack and under its limit -- and deletes the task. Nothing is copied back, and the
+             * EXC_RETURN is the one this SVC was taken with, so the frame type on return is the one
+             * the hardware stacked. The flags are cleared as in vSystemCallEnter(): a deleter still
+             * waiting for the call to end may claim the task outright now, and the park and the
+             * claim settle between them who deletes it. */
+            if( __atomic_load_n( &( pxMpuSettings->ulDeletePending ), __ATOMIC_RELAXED ) != 0UL )
+            {
+                pxMpuSettings->ulTaskFlags &= ( ~( portTASK_IN_APP_SYSTEM_CALL_FLAG | portTASK_WAIT_ABORTABLE_FLAG ) );
+                pulSystemCallStack[ portOFFSET_TO_PC ] = ( uint32_t ) prvPortParkTaskForDelete;
+
+                return ulLR;
+            }
+
             pulTaskStack = pxMpuSettings->xSystemCallStackInfo.pulTaskStack;
 
             /* Hardware Saved Stack Frame Size upon Exception entry:
@@ -3376,23 +3391,106 @@ BaseType_t xPortIsInsideInterrupt( void )
         }
 /*-----------------------------------------------------------*/
 
-/* See mpu_wrappers_v2_smp.c, prvPortTaskTryClaim(): called inside its critical section for a task
- * marked PENDING that is still inside an application system call. If that call is an address wait,
- * the notification ends it; the task re-checks its value outside the call, and its next system call
- * -- the wait's next prepare, at the latest -- parks it for the deleter. */
-        void vPortAddressWaitKick( TaskHandle_t xTask ) PRIVILEGED_FUNCTION;
+    #endif /* configPICO_ADDRESS_WAIT_NOTIFY_INDEX */
 
-        void vPortAddressWaitKick( TaskHandle_t xTask ) /* PRIVILEGED_FUNCTION */
+/* See portmacrocommon.h. The same critical section as every other user of the list, so a task in its
+ * creation call is counted and one whose control block is about to be freed is either counted or
+ * already gone. */
+    UBaseType_t uxPortCountChildren( uint32_t ulParentSerial ) PRIVILEGED_FUNCTION;
+
+    UBaseType_t uxPortCountChildren( uint32_t ulParentSerial ) /* PRIVILEGED_FUNCTION */
+    {
+        const xMPU_SETTINGS * pxSettings;
+        UBaseType_t uxCount = 0;
+
+        taskENTER_CRITICAL();
+        {
+            for( pxSettings = pxPortTaskSettingsList; pxSettings != NULL; pxSettings = pxSettings->pxNextTaskSettings )
+            {
+                if( pxSettings->ulParentSerial == ulParentSerial )
+                {
+                    uxCount++;
+                }
+            }
+        }
+        taskEXIT_CRITICAL();
+
+        return uxCount;
+    }
+/*-----------------------------------------------------------*/
+
+#endif /* #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) ) */
+/*-----------------------------------------------------------*/
+
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+/* See portmacrocommon.h. The claim calls this inside its critical section for a task it has just
+ * marked PENDING and not claimed, so the task is alive until the notifications are delivered -- the
+ * same guarantee uxPortAddressWake() rests on -- and both go through the FromISR variant for the
+ * reason prvPortSyncNotify() gives.
+ *
+ * The pico_sync one can stand in for the notification a waiter that timed out with its node taken
+ * collects (prvPortSyncWait()), and the real one then ends a later wait early. That is a spurious
+ * return, which every SDK primitive re-checks for, on a task that is on its way out. */
+    void vPortTaskDeleteKick( TaskHandle_t xTask ) PRIVILEGED_FUNCTION;
+
+    void vPortTaskDeleteKick( TaskHandle_t xTask ) /* PRIVILEGED_FUNCTION */
+    {
+        #if ( ( configENABLE_ACCESS_CONTROL_LIST == 1 ) && defined( configPICO_ADDRESS_WAIT_NOTIFY_INDEX ) )
         {
             if( xTaskGetMPUSettings( xTask )->pvAddressWait != NULL )
             {
                 vTaskNotifyGiveIndexedFromISR( xTask, configPICO_ADDRESS_WAIT_NOTIFY_INDEX, NULL );
             }
         }
+        #endif
 
-    #endif /* configPICO_ADDRESS_WAIT_NOTIFY_INDEX */
+        #if ( configSUPPORT_PICO_SYNC_INTEROP == 1 )
+        {
+            vTaskNotifyGiveIndexedFromISR( xTask, configPICO_SYNC_NOTIFY_INDEX, NULL );
+        }
+        #endif
+    }
+/*-----------------------------------------------------------*/
 
-#endif /* #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) ) */
+    BaseType_t xPortTaskDeletePending( void ) PRIVILEGED_FUNCTION;
+
+    BaseType_t xPortTaskDeletePending( void ) /* PRIVILEGED_FUNCTION */
+    {
+        return ( __atomic_load_n( &( xTaskGetMPUSettings( NULL )->ulDeletePending ), __ATOMIC_RELAXED ) != 0UL ) ? pdTRUE : pdFALSE;
+    }
+/*-----------------------------------------------------------*/
+
+/* See portmacrocommon.h. ulTaskFlags is written by its own task only -- here in thread mode, in
+ * vSystemCallEnter() and ulSystemCallExit() from its own SVCs -- so the read-modify-write cannot lose
+ * an update; the deleter on the other core only reads it. */
+    BaseType_t xPortTaskEnterAbortableWait( void ) PRIVILEGED_FUNCTION;
+
+    BaseType_t xPortTaskEnterAbortableWait( void ) /* PRIVILEGED_FUNCTION */
+    {
+        xMPU_SETTINGS * const pxSettings = xTaskGetMPUSettings( NULL );
+
+        pxSettings->ulTaskFlags |= portTASK_WAIT_ABORTABLE_FLAG;
+        __atomic_thread_fence( __ATOMIC_SEQ_CST );
+
+        if( __atomic_load_n( &( pxSettings->ulDeletePending ), __ATOMIC_RELAXED ) != 0UL )
+        {
+            pxSettings->ulTaskFlags &= ( ~portTASK_WAIT_ABORTABLE_FLAG );
+            return pdFALSE;
+        }
+
+        return pdTRUE;
+    }
+/*-----------------------------------------------------------*/
+
+    void vPortTaskLeaveAbortableWait( void ) PRIVILEGED_FUNCTION;
+
+    void vPortTaskLeaveAbortableWait( void ) /* PRIVILEGED_FUNCTION */
+    {
+        xTaskGetMPUSettings( NULL )->ulTaskFlags &= ( ~portTASK_WAIT_ABORTABLE_FLAG );
+    }
+
+#endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 /*-----------------------------------------------------------*/
 
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
