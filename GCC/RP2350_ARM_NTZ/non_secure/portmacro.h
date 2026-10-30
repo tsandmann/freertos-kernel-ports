@@ -278,9 +278,44 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
 
     void vPortSyncCleanUpTask( void * pxTCB );
 
-    #define portCLEAN_UP_TCB( pxTCB )    vPortSyncCleanUpTask( ( void * ) ( pxTCB ) )
+    #define portSYNC_CLEAN_UP_TASK( pxTCB )    vPortSyncCleanUpTask( ( void * ) ( pxTCB ) )
+
+#else
+
+    #define portSYNC_CLEAN_UP_TASK( pxTCB )    do {} while( 0 )
 
 #endif
+
+/* The consumer's per-task cleanup hook, called last, in whichever task deletes: the deleter, or the
+ * idle task for a task that deleted itself. It is the one point at which a task is provably gone. It
+ * is handed the TCB (the task's handle, about to be freed), a serial of 0 -- this port has no task
+ * serial, the MPU variant passes its creation serial in the same place -- and the task's FreeRTOS TLS
+ * array, NULL when configNUM_THREAD_LOCAL_STORAGE_POINTERS is 0. The macro reads both out of the
+ * TCB; it expands inside tasks.c, where TCB_t is complete. The hook must not block. The weak default
+ * in port.c does nothing. */
+#if ( defined( configNUM_THREAD_LOCAL_STORAGE_POINTERS ) && ( configNUM_THREAD_LOCAL_STORAGE_POINTERS > 0 ) )
+
+    #define portTCB_TLS_POINTERS( pxTCB )    ( ( void * const * ) ( pxTCB )->pvThreadLocalStoragePointers )
+
+#else
+
+    #define portTCB_TLS_POINTERS( pxTCB )    ( ( void * const * ) NULL )
+
+#endif
+
+void vPortCleanUpTCB( void * pxTCB,
+                      uint32_t ulSerial,
+                      void * const * pvTlsPointers );
+
+#define portCLEAN_UP_TCB( pxTCB )                                                    \
+    do {                                                                             \
+        portSYNC_CLEAN_UP_TASK( pxTCB );                                             \
+        vPortCleanUpTCB( ( void * ) ( pxTCB ), 0UL, portTCB_TLS_POINTERS( pxTCB ) ); \
+    } while( 0 )
+
+/* Separate marker for consumers, because #ifdef portCLEAN_UP_TCB tells them nothing: FreeRTOS.h
+ * defines it as a ( void ) no-op when no port did, so it is set in *every* build. */
+#define portCLEAN_UP_TCB_HOOK    1
 
 /* *INDENT-OFF* */
 #ifdef __cplusplus

@@ -2223,6 +2223,18 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 #endif /* if ( configNUMBER_OF_CORES > 1 ) */
 /*-----------------------------------------------------------*/
 
+/* Weak default for the per-task cleanup hook declared in portmacro.h, so a consumer with nothing to
+ * release when a task dies links without providing one. */
+__attribute__( ( weak ) ) void vPortCleanUpTCB( void * pxTCB,
+                                                uint32_t ulSerial,
+                                                void * const * pvTlsPointers )
+{
+    ( void ) pxTCB;
+    ( void ) ulSerial;
+    ( void ) pvTlsPointers;
+}
+/*-----------------------------------------------------------*/
+
 void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
 {
     /* Not implemented in ports where there is nothing to return to.

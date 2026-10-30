@@ -32,17 +32,17 @@ What differs from the sibling port:
    `stack_macros.h` compiles the kernel's stack check out for every MPU port.
  * `portmacro.h`: `portSIO_BASE` -- the base address `portasm.c` reads the CPUID from. Defaults to
    the secure `SIO_BASE`; a Non-secure build would point it at `SIO_NONSEC_BASE`.
- * `portmacro.h` / `port.c`: `portCLEAN_UP_TCB()` -- the non-MPU port defines it only for the
-   pico_sync cleanup (`vPortSyncCleanUpTask()`), which runs here first as well. It routes
-   `prvDeleteTCB()`'s first action to `vPortCleanUpTCB( pxTCB->pvThreadLocalStoragePointers )`, the
-   one moment at which a task is provably gone (for a self-deleted task it runs in the idle task).
-   `xTaskCreateRestricted()` -- the only entry point taking a `MemoryRegion_t` table, hence the only
-   way to an unprivileged task -- does not allocate the stack and the kernel never frees it, so
-   without this hook every such thread would have to be handed storage that outlives it. pico-gthr
-   overrides the weak default in `port.c` and releases the stack it allocated. `port.c` also carries
-   the marker `portCLEAN_UP_TCB_HOOK`, because `#ifdef portCLEAN_UP_TCB` discriminates nothing:
-   `FreeRTOS.h` defines that macro as a no-op in every build where no port did. Full rationale in
-   `pico-frtos/docs/mpu-port.md`.
+ * `portmacro.h` / `port.c`: `portCLEAN_UP_TCB()` -- `prvDeleteTCB()`'s first action, the one
+   moment at which a task is provably gone (for a self-deleted task it runs in the idle task). It
+   runs the pico_sync cleanup (`vPortSyncCleanUpTask()`), the port's own halves (settings unlink,
+   system call stack), and last the consumer hook
+   `vPortCleanUpTCB( pxTCB, pxTCB->xMPUSettings.ulTaskSerial, pxTCB->pvThreadLocalStoragePointers )`
+   -- the TLS argument is NULL without TLS slots. The TCB is the internal handle, not the pool index
+   the wrappers take; the serial is the identity that is never reissued. The non-MPU port calls the
+   same hook with a serial of 0. The weak default in `port.c` does nothing; a consumer overrides it to
+   release what it holds on behalf of a dying task. `portmacro.h` also carries the marker
+   `portCLEAN_UP_TCB_HOOK`, because `#ifdef portCLEAN_UP_TCB` discriminates nothing: `FreeRTOS.h`
+   defines that macro as a no-op in every build where no port did.
  * `port.c`: `vPortStoreTaskMPUSettings()` skips a task's own stack region when one of the task's
    configurable regions already covers the stack with read/write access
    (`prvStackIsCoveredByTaskRegion()`). Upstream knows only one such case -- a stack inside the

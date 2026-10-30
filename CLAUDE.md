@@ -137,7 +137,7 @@ Eight fixes on top of upstream, all in `GCC/RP2350_ARM_NTZ/non_secure/` (plus a 
 
 8. **`port.c` / `portmacro.h` — a task deleted inside a pico_sync wait.** Its wait node lies on the
    stack the kernel is about to free, and a notifier may already hold its handle with the lock
-   released. `portCLEAN_UP_TCB()` — defined in this port for that alone — calls
+   released. `portCLEAN_UP_TCB()` calls
    `vPortSyncCleanUpTask()`, which unlinks the task's nodes from every non-empty wait list under
    that list's lock and then waits until no notify pass is in flight
    (`ulPortSyncNotifiesInFlight[]`, counted under the lock before a pass takes a node). Two details
@@ -270,6 +270,11 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     list of their own; the wake walks only that list under the ISR lock, and returns
     before the lock when it is empty -- a barrier and one load, safe because the prepare orders its
     list entry before the caller's load of the value with a barrier of its own.
+13. **Per-task cleanup hook in both ports** — `vPortCleanUpTCB()` takes the TCB, the task serial and
+    the TLS array and is called last in `portCLEAN_UP_TCB()`, in every configuration of both ports: 
+    the MPU variant passes `xMPUSettings.ulTaskSerial`, the plain port 0, and the TLS argument is NULL
+    without TLS slots. The plain port's macro becomes a sequence of the pico_sync cleanup and the hook,
+    and gains the weak default and `portCLEAN_UP_TCB_HOOK`.
 
 Fork tags are `<kernel version>_<fork revision>`; the kernel-pin move to V11.3.1 restarts the suffix.
 

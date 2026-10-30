@@ -2510,11 +2510,15 @@ void vPortFreeSystemCallStack( void * pxTCB ) /* PRIVILEGED_FUNCTION */
 
 #ifdef portCLEAN_UP_TCB_HOOK
 
-/* Weak default for the per-task cleanup hook declared in portmacro.h, so a consumer that does not
- * create restricted tasks links without providing one. An override need not sit in
+/* Weak default for the per-task cleanup hook declared in portmacro.h, so a consumer with nothing to
+ * release when a task dies links without providing one. An override need not sit in
  * privileged flash -- privileged code may execute the unprivileged text region. */
-__attribute__( ( weak ) ) void vPortCleanUpTCB( void * const * pvTlsPointers ) /* PRIVILEGED_FUNCTION */
+__attribute__( ( weak ) ) void vPortCleanUpTCB( void * pxTCB,
+                                                uint32_t ulSerial,
+                                                void * const * pvTlsPointers ) /* PRIVILEGED_FUNCTION */
 {
+    ( void ) pxTCB;
+    ( void ) ulSerial;
     ( void ) pvTlsPointers;
 }
 /*-----------------------------------------------------------*/

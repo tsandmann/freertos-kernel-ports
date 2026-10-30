@@ -296,12 +296,19 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
  * the idle task, long after the task stopped executing. Immediately afterwards the kernel frees the
  * TCB and, for tskSTATICALLY_ALLOCATED_STACK_ONLY, leaves the stack alone.
  *
- * The macro reads pvThreadLocalStoragePointers straight out of the TCB. It expands inside tasks.c,
- * where TCB_t is complete, and the FreeRTOS TLS array is the one per-task store that survives the
- * task's execution. Upstream's TriCore port reaches into the TCB the same way.
+ * The consumer's hook, vPortCleanUpTCB(), is handed three things, all read straight out of the TCB:
+ * the TCB itself, the task's creation serial and its FreeRTOS TLS array. The macro expands inside
+ * tasks.c, where TCB_t is complete; upstream's TriCore port reaches into the TCB the same way. The
+ * TCB is the *internal* handle -- under wrappers v2 not the pool index the MPU_<API>() wrappers take,
+ * so it identifies the task but cannot be passed back into the task API. The serial
+ * (xMPU_SETTINGS::ulTaskSerial in portmacrocommon.h) is the identity that is never reissued, and the
+ * TLS array the one per-task store that survives the task's execution; it is NULL when
+ * configNUM_THREAD_LOCAL_STORAGE_POINTERS is 0.
  *
- * The non-MPU port defines portCLEAN_UP_TCB() for the pico_sync cleanup alone and has no consumer
- * hook: nothing there creates a restricted task. See RP2350_ARM_NTZ_MPU/README.md. */
+ * The hook runs last, after the port's own halves below, in whichever task deletes: the deleter, or
+ * the idle task for a task that deleted itself. It must not block.
+ *
+ * The non-MPU port calls the same hook, with a serial of 0. See RP2350_ARM_NTZ_MPU/README.md. */
 /* The port's own half of the cleanup, which is not the consumer's hook and must run whether or not
  * there is one: an unprivileged task owns a system call stack from the privileged heap (see
  * xSYSTEM_CALL_STACK_INFO in portmacrocommon.h) and this is where it goes back. Taken as void * so
@@ -351,33 +358,35 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
 
 #endif
 
-#if ( ( configENABLE_MPU == 1 ) && defined( configNUM_THREAD_LOCAL_STORAGE_POINTERS ) && ( configNUM_THREAD_LOCAL_STORAGE_POINTERS > 0 ) )
+#if ( defined( configNUM_THREAD_LOCAL_STORAGE_POINTERS ) && ( configNUM_THREAD_LOCAL_STORAGE_POINTERS > 0 ) )
+
+    #define portTCB_TLS_POINTERS( pxTCB )    ( ( void * const * ) ( pxTCB )->pvThreadLocalStoragePointers )
+
+#else
+
+    #define portTCB_TLS_POINTERS( pxTCB )    ( ( void * const * ) NULL )
+
+#endif
+
+#if ( configENABLE_MPU == 1 )
 
     /* No PRIVILEGED_FUNCTION here: portmacro.h is parsed from portable.h, before mpu_wrappers.h has
      * defined that macro. The definition in port.c carries the placement. */
-    void vPortCleanUpTCB( void * const * pvTlsPointers );
+    void vPortCleanUpTCB( void * pxTCB,
+                          uint32_t ulSerial,
+                          void * const * pvTlsPointers );
 
-    #define portCLEAN_UP_TCB( pxTCB )                        \
-    do {                                                     \
-        portSYNC_CLEAN_UP_TASK( pxTCB );                     \
-        portUNLINK_TASK_SETTINGS( pxTCB );                   \
-        portFREE_SYSTEM_CALL_STACK( pxTCB );                 \
-        vPortCleanUpTCB( ( pxTCB )->pvThreadLocalStoragePointers ); \
+    #define portCLEAN_UP_TCB( pxTCB )                                                                   \
+    do {                                                                                                \
+        portSYNC_CLEAN_UP_TASK( pxTCB );                                                                \
+        portUNLINK_TASK_SETTINGS( pxTCB );                                                              \
+        portFREE_SYSTEM_CALL_STACK( pxTCB );                                                            \
+        vPortCleanUpTCB( ( void * ) ( pxTCB ), ( pxTCB )->xMPUSettings.ulTaskSerial, portTCB_TLS_POINTERS( pxTCB ) ); \
     } while( 0 )
 
     /* Separate marker for consumers, because #ifdef portCLEAN_UP_TCB tells them nothing: FreeRTOS.h
      * defines it as a ( void ) no-op when no port did, so it is set in *every* build. */
     #define portCLEAN_UP_TCB_HOOK        1
-
-#elif ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
-
-    /* No consumer hook in this configuration, but the system call stack still has an owner. */
-    #define portCLEAN_UP_TCB( pxTCB )             \
-    do {                                          \
-        portSYNC_CLEAN_UP_TASK( pxTCB );          \
-        portUNLINK_TASK_SETTINGS( pxTCB );        \
-        portFREE_SYSTEM_CALL_STACK( pxTCB );      \
-    } while( 0 )
 
 #endif
 
