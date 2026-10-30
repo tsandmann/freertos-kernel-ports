@@ -59,15 +59,14 @@ Eight fixes on top of upstream, all in `GCC/RP2350_ARM_NTZ/non_secure/` (plus a 
    entry). **It must be free on every task**, since malloc and stdio can block in an SDK primitive —
    the consumer sets `configTASK_NOTIFICATION_ARRAY_ENTRIES` accordingly.
 
-   Fixed at the same time: the ISR notify path used `xEventGroupSetBitsFromISR()`, i.e.
-   `xTimerPendFunctionCallFromISR()` — the wake-up was deferred to the timer service task and was 
-   silently dropped when the timer queue was full, a return value the port never checked. 
-   Now `vTaskNotifyGiveIndexedFromISR()`.
+   The ISR notify path uses `vTaskNotifyGiveIndexedFromISR()`. Upstream's
+   `xEventGroupSetBitsFromISR()` goes through `xTimerPendFunctionCallFromISR()`, which defers the
+   wake-up to the timer service task and drops it silently when the timer queue is full.
 
    **Not a regression of this port** — the same code is in the RP2040 port of the upstream kernel
    and in the raspberrypi fork's RP2350 port, introduced in kernel commit `fb6e5f026`
    (2024-07-31, *"RP2040 Updates: … Fix SDK pico_sync…"*), which dropped the older ports' deferred
-   interrupt enable. Worth reporting upstream. 
+   interrupt enable. 
 
    **Untested path:** the `configNUMBER_OF_CORES == 1` cross-core branch (`uxCrossCoreEventBits`
    became a per-lock mask) is compile-time excluded on this SMP build.
@@ -287,7 +286,8 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     outside such a bracket does not expect. Also `xPortTaskDeletePending()` and
     `uxPortCountChildren()`. Depends on steps 11 and 12.
 
-Fork tags are `<kernel version>_<fork revision>`; the kernel-pin move to V11.3.1 restarts the suffix.
+Fork tags are `<kernel version>_<fork revision>`: a rebase onto a newer upstream bumps the suffix, a
+kernel-pin move changes the prefix and restarts the suffix.
 
 ## GCC/RP2350_ARM_NTZ architecture
 
@@ -314,7 +314,7 @@ kernel ≥ V11.2.0 (SMP lock macros take `xCoreID`) and pico-sdk ≥ 2.0.0.
 
 ### How the consumer wires it up
 
-Set `FREERTOS_KERNEL_PATH` and `FREERTOS_PORT_PATH` explicitly and call 
+The consumer sets `FREERTOS_KERNEL_PATH` and `FREERTOS_PORT_PATH` explicitly, calls
 `add_subdirectory(${FREERTOS_PORT_PATH} FreeRTOS-Kernel)`, then appends its config directory
 to `FreeRTOS-Kernel`'s INTERFACE includes so every TU sees the consumer's `FreeRTOSConfig.h`. 
 The port's own `FREERTOS_KERNEL_PATH` fallback (`${CMAKE_CURRENT_LIST_DIR}/../../../../..`) assumes 
@@ -343,4 +343,4 @@ Do not add speculative assertions, static_asserts, or restrictive constraints (e
 
 Code comments and documentation describe **only the current state**. Never record history in them: no "until version x", "before xx.yy. this was …", "changed because of a bug on …", "as found in review X", "formerly", "no longer", "now" in the sense of "since the last change". The history belongs in git; a comment or doc explains what is and why, never what was.
 
-Dependencies point in one direction only: a consumer project knows this framework, never the other way round. Code, comments and documentation in this repository (and in its own submodules relative to their embedding repo) must never mention, reference or describe a project that embeds it — no consumer names, paths, symbols or use cases. When an example is needed, use `examples/` of this repository.
+Dependencies point in one direction only: a consumer project knows this fork, never the other way round. Code, comments and documentation in this repository must never mention, reference or describe a project that embeds it — no consumer names, paths, symbols or use cases; say "the consumer" instead.
