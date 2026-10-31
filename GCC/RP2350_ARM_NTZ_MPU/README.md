@@ -36,10 +36,11 @@ What differs from the sibling port:
    moment at which a task is provably gone (for a self-deleted task it runs in the idle task). It
    runs the pico_sync cleanup (`vPortSyncCleanUpTask()`), the port's own halves (settings unlink,
    system call stack), and last the consumer hook
-   `vPortCleanUpTCB( pxTCB, pxTCB->xMPUSettings.ulTaskSerial, pxTCB->pvThreadLocalStoragePointers )`
-   -- the TLS argument is NULL without TLS slots. The TCB is the internal handle, not the pool index
-   the wrappers take; the serial is the identity that is never reissued. The non-MPU port calls the
-   same hook with a serial of 0. The weak default in `port.c` does nothing; a consumer overrides it to
+   `vPortCleanUpTCB( pxTCB, pxTCB->xMPUSettings.ulTaskSerial, pxTCB->pvThreadLocalStoragePointers, xPrivileged )`
+   -- the TLS argument is NULL without TLS slots, `xPrivileged` is `portTASK_IS_PRIVILEGED_FLAG`,
+   which only task creation writes. The TCB is the internal handle, not the pool index the wrappers
+   take; the serial is the identity that is never reissued. The non-MPU port calls the same hook with
+   a serial of 0 and `pdTRUE`. The weak default in `port.c` does nothing; a consumer overrides it to
    release what it holds on behalf of a dying task. `portmacro.h` also carries the marker
    `portCLEAN_UP_TCB_HOOK`, because `#ifdef portCLEAN_UP_TCB` discriminates nothing: `FreeRTOS.h`
    defines that macro as a no-op in every build where no port did.

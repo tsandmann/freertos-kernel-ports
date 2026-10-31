@@ -296,19 +296,23 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
  * the idle task, long after the task stopped executing. Immediately afterwards the kernel frees the
  * TCB and, for tskSTATICALLY_ALLOCATED_STACK_ONLY, leaves the stack alone.
  *
- * The consumer's hook, vPortCleanUpTCB(), is handed three things, all read straight out of the TCB:
- * the TCB itself, the task's creation serial and its FreeRTOS TLS array. The macro expands inside
+ * The consumer's hook, vPortCleanUpTCB(), is handed four things, all read straight out of the TCB:
+ * the TCB itself, the task's creation serial, its FreeRTOS TLS array and whether it was created
+ * privileged. The macro expands inside
  * tasks.c, where TCB_t is complete; upstream's TriCore port reaches into the TCB the same way. The
  * TCB is the *internal* handle -- under wrappers v2 not the pool index the MPU_<API>() wrappers take,
  * so it identifies the task but cannot be passed back into the task API. The serial
  * (xMPU_SETTINGS::ulTaskSerial in portmacrocommon.h) is the identity that is never reissued, and the
  * TLS array the one per-task store that survives the task's execution; it is NULL when
- * configNUM_THREAD_LOCAL_STORAGE_POINTERS is 0.
+ * configNUM_THREAD_LOCAL_STORAGE_POINTERS is 0. The privilege is portTASK_IS_PRIVILEGED_FLAG, which
+ * only task creation writes: what a consumer needs to tell a pointer an unprivileged task could have
+ * planted in its TLS array from one privileged code put there.
  *
  * The hook runs last, after the port's own halves below, in whichever task deletes: the deleter, or
  * the idle task for a task that deleted itself. It must not block.
  *
- * The non-MPU port calls the same hook, with a serial of 0. See RP2350_ARM_NTZ_MPU/README.md. */
+ * The non-MPU port calls the same hook, with a serial of 0 and every task privileged. See
+ * RP2350_ARM_NTZ_MPU/README.md. */
 /* The port's own half of the cleanup, which is not the consumer's hook and must run whether or not
  * there is one: an unprivileged task owns a system call stack from the privileged heap (see
  * xSYSTEM_CALL_STACK_INFO in portmacrocommon.h) and this is where it goes back. Taken as void * so
@@ -374,14 +378,19 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
      * defined that macro. The definition in port.c carries the placement. */
     void vPortCleanUpTCB( void * pxTCB,
                           uint32_t ulSerial,
-                          void * const * pvTlsPointers );
+                          void * const * pvTlsPointers,
+                          BaseType_t xPrivileged );
+
+    #define portTCB_IS_PRIVILEGED( pxTCB ) \
+    ( ( ( ( pxTCB )->xMPUSettings.ulTaskFlags & portTASK_IS_PRIVILEGED_FLAG ) != 0UL ) ? pdTRUE : pdFALSE )
 
     #define portCLEAN_UP_TCB( pxTCB )                                                                   \
     do {                                                                                                \
         portSYNC_CLEAN_UP_TASK( pxTCB );                                                                \
         portUNLINK_TASK_SETTINGS( pxTCB );                                                              \
         portFREE_SYSTEM_CALL_STACK( pxTCB );                                                            \
-        vPortCleanUpTCB( ( void * ) ( pxTCB ), ( pxTCB )->xMPUSettings.ulTaskSerial, portTCB_TLS_POINTERS( pxTCB ) ); \
+        vPortCleanUpTCB( ( void * ) ( pxTCB ), ( pxTCB )->xMPUSettings.ulTaskSerial,                    \
+                         portTCB_TLS_POINTERS( pxTCB ), portTCB_IS_PRIVILEGED( pxTCB ) );               \
     } while( 0 )
 
     /* Separate marker for consumers, because #ifdef portCLEAN_UP_TCB tells them nothing: FreeRTOS.h

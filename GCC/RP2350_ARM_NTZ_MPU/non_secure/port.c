@@ -2530,11 +2530,13 @@ void vPortFreeSystemCallStack( void * pxTCB ) /* PRIVILEGED_FUNCTION */
  * privileged flash -- privileged code may execute the unprivileged text region. */
 __attribute__( ( weak ) ) void vPortCleanUpTCB( void * pxTCB,
                                                 uint32_t ulSerial,
-                                                void * const * pvTlsPointers ) /* PRIVILEGED_FUNCTION */
+                                                void * const * pvTlsPointers,
+                                                BaseType_t xPrivileged ) /* PRIVILEGED_FUNCTION */
 {
     ( void ) pxTCB;
     ( void ) ulSerial;
     ( void ) pvTlsPointers;
+    ( void ) xPrivileged;
 }
 /*-----------------------------------------------------------*/
 

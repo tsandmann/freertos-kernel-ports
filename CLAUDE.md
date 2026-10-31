@@ -267,10 +267,11 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     list of their own; the wake walks only that list under the ISR lock, and returns
     before the lock when it is empty -- a barrier and one load, safe because the prepare orders its
     list entry before the caller's load of the value with a barrier of its own.
-13. **Per-task cleanup hook in both ports** — `vPortCleanUpTCB()` takes the TCB, the task serial and
-    the TLS array and is called last in `portCLEAN_UP_TCB()`, in every configuration of both ports: 
-    the MPU variant passes `xMPUSettings.ulTaskSerial`, the plain port 0, and the TLS argument is NULL
-    without TLS slots. The plain port's macro becomes a sequence of the pico_sync cleanup and the hook,
+13. **Per-task cleanup hook in both ports** — `vPortCleanUpTCB()` takes the TCB, the task serial, the
+    TLS array and the task's privilege and is called last in `portCLEAN_UP_TCB()`, in every
+    configuration of both ports: the MPU variant passes `xMPUSettings.ulTaskSerial` and
+    `portTASK_IS_PRIVILEGED_FLAG`, the plain port 0 and `pdTRUE`, and the TLS argument is NULL without
+    TLS slots. The plain port's macro becomes a sequence of the pico_sync cleanup and the hook,
     and gains the weak default and `portCLEAN_UP_TCB_HOOK`.
 14. **No delete inside an application system call** — MPU variant only. `MPU_xPortTaskDeleteSettled()`
     never claims a task that is inside one: it marks it PENDING, kicks it every tick while it waits, and

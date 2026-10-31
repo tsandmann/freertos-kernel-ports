@@ -2227,11 +2227,13 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
  * release when a task dies links without providing one. */
 __attribute__( ( weak ) ) void vPortCleanUpTCB( void * pxTCB,
                                                 uint32_t ulSerial,
-                                                void * const * pvTlsPointers )
+                                                void * const * pvTlsPointers,
+                                                BaseType_t xPrivileged )
 {
     ( void ) pxTCB;
     ( void ) ulSerial;
     ( void ) pvTlsPointers;
+    ( void ) xPrivileged;
 }
 /*-----------------------------------------------------------*/
 
