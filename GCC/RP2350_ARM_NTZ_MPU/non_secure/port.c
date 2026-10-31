@@ -3197,6 +3197,36 @@ BaseType_t xPortIsInsideInterrupt( void )
     }
 /*-----------------------------------------------------------*/
 
+/* taskENTER_CRITICAL_FROM_ISR() / taskEXIT_CRITICAL_FROM_ISR() for a caller that may be a task.
+ *
+ * The ISR-lock-only critical section is what the lists below need (see vPortUnlinkTaskSettings()),
+ * but vTaskEnterCriticalFromISR() reads the core number *before* it raises BASEPRI. An ISR cannot
+ * change cores in between; a task can. Switched out there, it resumes on the other core with the
+ * first core's number, takes the ISR lock and the nesting count in that core's name, and its exit --
+ * which reads the number again, correctly -- releases nothing: the ISR lock stays held, owned by a
+ * core that does not know it, and the next full critical section on either core deadlocks against
+ * the task lock. Raising BASEPRI first keeps the caller on its core from the read to the exit, and
+ * the kernel keeps all of the lock and nesting bookkeeping. In an ISR the outer mask is a no-op.
+ *
+ * The outer mask is restored separately rather than handed to the exit, because the exit restores
+ * nothing while the scheduler is not running. */
+    static portFORCE_INLINE UBaseType_t prvPortEnterIsrLockCritical( UBaseType_t * puxInnerStatus )
+    {
+        const UBaseType_t uxOuterStatus = portSET_INTERRUPT_MASK_FROM_ISR();
+
+        *puxInnerStatus = taskENTER_CRITICAL_FROM_ISR();
+
+        return uxOuterStatus;
+    }
+
+    static portFORCE_INLINE void prvPortExitIsrLockCritical( UBaseType_t uxOuterStatus,
+                                                             UBaseType_t uxInnerStatus )
+    {
+        taskEXIT_CRITICAL_FROM_ISR( uxInnerStatus );
+        portCLEAR_INTERRUPT_MASK_FROM_ISR( uxOuterStatus );
+    }
+/*-----------------------------------------------------------*/
+
     #ifdef configPICO_ADDRESS_WAIT_NOTIFY_INDEX
 
 /* Head of the list of the tasks with an address recorded, see xMPU_SETTINGS::pxNextAddressWaiter.
@@ -3245,9 +3275,10 @@ BaseType_t xPortIsInsideInterrupt( void )
     {
         xMPU_SETTINGS * const pxSettings = xTaskGetMPUSettings( ( TaskHandle_t ) pxTCB );
         xMPU_SETTINGS ** ppxLink;
-        UBaseType_t uxSavedInterruptStatus;
+        UBaseType_t uxOuterStatus;
+        UBaseType_t uxInnerStatus;
 
-        uxSavedInterruptStatus = taskENTER_CRITICAL_FROM_ISR();
+        uxOuterStatus = prvPortEnterIsrLockCritical( &uxInnerStatus );
         {
             for( ppxLink = &pxPortTaskSettingsList; *ppxLink != NULL; ppxLink = &( ( *ppxLink )->pxNextTaskSettings ) )
             {
@@ -3265,7 +3296,7 @@ BaseType_t xPortIsInsideInterrupt( void )
             }
             #endif
         }
-        taskEXIT_CRITICAL_FROM_ISR( uxSavedInterruptStatus );
+        prvPortExitIsrLockCritical( uxOuterStatus, uxInnerStatus );
     }
 /*-----------------------------------------------------------*/
 
@@ -3329,16 +3360,17 @@ BaseType_t xPortIsInsideInterrupt( void )
         BaseType_t xPortAddressWaitBlock( TickType_t xTicksToWait ) /* PRIVILEGED_FUNCTION */
         {
             xMPU_SETTINGS * const pxSettings = xTaskGetMPUSettings( NULL );
-            UBaseType_t uxSavedInterruptStatus;
+            UBaseType_t uxOuterStatus;
+            UBaseType_t uxInnerStatus;
             uint32_t ulNotified;
 
             ulNotified = ulTaskNotifyTakeIndexed( configPICO_ADDRESS_WAIT_NOTIFY_INDEX, pdTRUE, xTicksToWait );
 
-            uxSavedInterruptStatus = taskENTER_CRITICAL_FROM_ISR();
+            uxOuterStatus = prvPortEnterIsrLockCritical( &uxInnerStatus );
             {
                 prvPortAddressWaiterUnlink( pxSettings );
             }
-            taskEXIT_CRITICAL_FROM_ISR( uxSavedInterruptStatus );
+            prvPortExitIsrLockCritical( uxOuterStatus, uxInnerStatus );
 
             return ( ulNotified != 0UL ) ? pdTRUE : pdFALSE;
         }
@@ -3361,7 +3393,8 @@ BaseType_t xPortIsInsideInterrupt( void )
         UBaseType_t uxPortAddressWake( const void * pvAddress ) /* PRIVILEGED_FUNCTION */
         {
             BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-            UBaseType_t uxSavedInterruptStatus;
+            UBaseType_t uxOuterStatus;
+            UBaseType_t uxInnerStatus;
             UBaseType_t uxWoken = 0;
             xMPU_SETTINGS * pxSettings;
 
@@ -3372,7 +3405,7 @@ BaseType_t xPortIsInsideInterrupt( void )
                 return 0;
             }
 
-            uxSavedInterruptStatus = taskENTER_CRITICAL_FROM_ISR();
+            uxOuterStatus = prvPortEnterIsrLockCritical( &uxInnerStatus );
             {
                 for( pxSettings = pxPortAddressWaiters; pxSettings != NULL; pxSettings = pxSettings->pxNextAddressWaiter )
                 {
@@ -3385,7 +3418,7 @@ BaseType_t xPortIsInsideInterrupt( void )
                     }
                 }
             }
-            taskEXIT_CRITICAL_FROM_ISR( uxSavedInterruptStatus );
+            prvPortExitIsrLockCritical( uxOuterStatus, uxInnerStatus );
 
             portYIELD_FROM_ISR( xHigherPriorityTaskWoken );
 

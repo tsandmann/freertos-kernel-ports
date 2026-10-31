@@ -286,6 +286,14 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     `portTASK_WAIT_ABORTABLE_FLAG`; an abort makes any `portMAX_DELAY` wait return early, which code
     outside such a bracket does not expect. Also `xPortTaskDeletePending()` and
     `uxPortCountChildren()`. Depends on steps 11 and 12.
+15. **ISR-lock critical sections entered from a task** — MPU variant only. `vPortUnlinkTaskSettings()`,
+    `xPortAddressWaitBlock()` and `uxPortAddressWake()` take the ISR lock alone and run in task context
+    as well, but `vTaskEnterCriticalFromISR()` reads the core number before it raises BASEPRI: a task
+    switched out in between takes the ISR lock and the nesting count in the other core's name, its exit
+    releases nothing, and the next full critical section deadlocks the two cores against the task lock.
+    `prvPortEnterIsrLockCritical()` / `prvPortExitIsrLockCritical()` raise BASEPRI first and restore it
+    last, the kernel keeps the bookkeeping. Every new ISR-lock-only section that a task can reach goes
+    through the pair. Depends on steps 11 and 12.
 
 Fork tags are `<kernel version>_<fork revision>`: a rebase onto a newer upstream bumps the suffix, a
 kernel-pin move changes the prefix and restarts the suffix.
