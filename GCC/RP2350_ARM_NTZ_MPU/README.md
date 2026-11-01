@@ -251,7 +251,10 @@ Some additional `config` options are defined [here](include/rp2040_config.h) whi
   is never dereferenced. The index is reserved on every task like the `pico_sync` one and must
   differ from it; set the `pico_sync` index explicitly then, since its default is the last entry. A
   settle delete (`MPU_xPortTaskDeleteSettled()`) ends an address wait of its target, and a wake
-  skips a task already claimed for deletion
+  skips a task already claimed for deletion. A prepare may name a `PortAddressWaitCounter_t`: the
+  port counts the task in until it leaves the waiter list again -- after its block, at its next
+  prepare, or when it is deleted -- and copies the count to a mirror for readers that may not read the
+  counter itself, so a caller can skip a wake when nobody waits
 - `xPortIsAuthorizedToAccessBuffer()` refuses a buffer of length 0 for an unprivileged task
   (`ulBufferLength - 1` wraps). Upstream behaviour; a system call that allows an empty transfer has
   to skip the check for it

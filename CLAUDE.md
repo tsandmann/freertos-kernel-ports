@@ -294,6 +294,12 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     `prvPortEnterIsrLockCritical()` / `prvPortExitIsrLockCritical()` raise BASEPRI first and restore it
     last, the kernel keeps the bookkeeping. Every new ISR-lock-only section that a task can reach goes
     through the pair. Depends on steps 11 and 12.
+16. **Address-wait counters** — MPU variant only. `vPortAddressWaitPrepare()` takes an optional
+    `PortAddressWaitCounter_t`: the port counts the task in under its lock and out wherever it takes it
+    off the waiter list -- the end of `xPortAddressWaitBlock()`, the task's next prepare, 
+    `vPortUnlinkTaskSettings()` for a deleted task -- never below 0, and copies the count to the mirror
+    after every change. The caller decides what a counter stands for; the port only counts. 
+    Depends on steps 12 and 15.
 
 Fork tags are `<kernel version>_<fork revision>`: a rebase onto a newer upstream bumps the suffix, a
 kernel-pin move changes the prefix and restarts the suffix.

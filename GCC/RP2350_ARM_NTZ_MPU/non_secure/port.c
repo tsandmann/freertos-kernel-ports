@@ -3234,7 +3234,34 @@ BaseType_t xPortIsInsideInterrupt( void )
  * empty-list test. */
         PRIVILEGED_DATA static xMPU_SETTINGS * volatile pxPortAddressWaiters = NULL;
 
-/* Take pxSettings off the waiter list if it is on it. Inside a critical section only. */
+/* Count pxCounter up or down by one, never below 0, and publish the result to its mirror. Inside a
+ * critical section that holds the ISR lock -- every caller does, so the read-modify-write is one. */
+        static void prvPortAddressWaitCount( PortAddressWaitCounter_t * pxCounter,
+                                             BaseType_t xUp ) PRIVILEGED_FUNCTION;
+
+        static void prvPortAddressWaitCount( PortAddressWaitCounter_t * pxCounter,
+                                             BaseType_t xUp ) /* PRIVILEGED_FUNCTION */
+        {
+            if( pxCounter != NULL )
+            {
+                if( xUp != pdFALSE )
+                {
+                    pxCounter->ulCount++;
+                }
+                else if( pxCounter->ulCount > 0UL )
+                {
+                    pxCounter->ulCount--;
+                }
+
+                if( pxCounter->pulMirror != NULL )
+                {
+                    *( pxCounter->pulMirror ) = pxCounter->ulCount;
+                }
+            }
+        }
+
+/* Take pxSettings off the waiter list if it is on it, and count it out. Inside a critical section
+ * only. */
         static void prvPortAddressWaiterUnlink( xMPU_SETTINGS * pxSettings ) PRIVILEGED_FUNCTION;
 
         static void prvPortAddressWaiterUnlink( xMPU_SETTINGS * pxSettings ) /* PRIVILEGED_FUNCTION */
@@ -3253,6 +3280,8 @@ BaseType_t xPortIsInsideInterrupt( void )
                 }
 
                 pxSettings->pvAddressWait = NULL;
+                prvPortAddressWaitCount( pxSettings->pxAddressWaitCounter, pdFALSE );
+                pxSettings->pxAddressWaitCounter = NULL;
             }
         }
 
@@ -3330,9 +3359,11 @@ BaseType_t xPortIsInsideInterrupt( void )
  * happened before the caller's load, one after it leaves a notification that this clear can no
  * longer take away. The barrier at the end orders the list entry before the caller's load, for the
  * wake that tests the list head without the critical section. */
-        void vPortAddressWaitPrepare( const void * pvAddress ) PRIVILEGED_FUNCTION;
+        void vPortAddressWaitPrepare( const void * pvAddress,
+                                      PortAddressWaitCounter_t * pxCounter ) PRIVILEGED_FUNCTION;
 
-        void vPortAddressWaitPrepare( const void * pvAddress ) /* PRIVILEGED_FUNCTION */
+        void vPortAddressWaitPrepare( const void * pvAddress,
+                                      PortAddressWaitCounter_t * pxCounter ) /* PRIVILEGED_FUNCTION */
         {
             xMPU_SETTINGS * const pxSettings = xTaskGetMPUSettings( NULL );
 
@@ -3345,8 +3376,18 @@ BaseType_t xPortIsInsideInterrupt( void )
                     pxSettings->pxNextAddressWaiter = pxPortAddressWaiters;
                     pxPortAddressWaiters = pxSettings;
                 }
+                else
+                {
+                    /* A prepare its compare made moot: that wait is over, and so is its count. */
+                    prvPortAddressWaitCount( pxSettings->pxAddressWaitCounter, pdFALSE );
+                }
 
                 pxSettings->pvAddressWait = pvAddress;
+                pxSettings->pxAddressWaitCounter = pxCounter;
+
+                /* Before the barrier, like the list entry: a reader of the count that stores its value
+                 * first and finds 0 then woke before the caller's load of the value. */
+                prvPortAddressWaitCount( pxCounter, pdTRUE );
                 __asm volatile ( "dmb" ::: "memory" );
             }
             taskEXIT_CRITICAL();

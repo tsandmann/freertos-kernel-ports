@@ -371,6 +371,22 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
         #define portDCP_CONTEXT_SIZE    0
     #endif
 
+    #if ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) && defined( configPICO_ADDRESS_WAIT_NOTIFY_INDEX )
+
+/* A count of address waiters, kept by the port: incremented by the prepare that names it, decremented
+ * wherever the port takes that waiter off its list again -- at the end of the block, at the task's
+ * next prepare, and when the task is deleted. ulCount is the authority and has to lie in memory only
+ * privileged code can write; after every change the port copies it to *pulMirror (unless NULL), for
+ * readers that may not read the authority. What a counter stands for -- one address, a group of
+ * them -- is the caller's choice; the port only counts. Never decremented below 0. */
+        typedef struct PortAddressWaitCounter
+        {
+            uint32_t ulCount;
+            volatile uint32_t * pulMirror;
+        } PortAddressWaitCounter_t;
+
+    #endif
+
     typedef struct MPU_SETTINGS
     {
         uint32_t ulMAIR0;                                              /**< MAIR0 for the task containing attributes for all the 4 per task regions. */
@@ -419,6 +435,9 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * their own, which is all uxPortAddressWake() walks. Linked by the prepare that sets the address,
  * unlinked by the block that clears it and by portCLEAN_UP_TCB(). */
                     struct MPU_SETTINGS * pxNextAddressWaiter;
+
+/* The counter the prepare named, NULL for none; counted down where the task leaves the list. */
+                    PortAddressWaitCounter_t * pxAddressWaitCounter;
                 #endif
             #endif
 
@@ -448,7 +467,8 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * @brief Address wait, the sleeping half of a futex-style wait on an arbitrary address.
  *
  * A wait is three steps, and the middle one belongs to the caller: vPortAddressWaitPrepare(addr)
- * records the address in the calling task's settings, the caller then loads the value it waits on
+ * records the address in the calling task's settings (and counts the task in pxCounter, if not NULL --
+ * see PortAddressWaitCounter_t), the caller then loads the value it waits on
  * and compares it with the one it last saw, and only if nothing changed does it call
  * xPortAddressWaitBlock(). A uxPortAddressWake(addr) after the prepare is never lost: it leaves a
  * notification on configPICO_ADDRESS_WAIT_NOTIFY_INDEX that ends the block at once. One before the
@@ -457,8 +477,9 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * The address is only compared, never dereferenced, here or anywhere in the port. What it points to
  * and whether the caller may read it is the caller's business.
  *
- * A prepare not followed by a block -- the compare saw a change -- leaves the address recorded until
- * the task's next prepare or block. A wake then reaches a task that does not wait; that costs a
+ * A prepare not followed by a block -- the compare saw a change -- leaves the address recorded, and
+ * the task counted, until the task's next prepare or block; xPortAddressWaitBlock( 0 ) ends both at
+ * once. A wake then reaches a task that does not wait; that costs a
  * notification the next prepare discards, which is why there is no "wake one": it could pick exactly
  * such a task and leave the real waiter asleep.
  *
@@ -474,7 +495,8 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * @return xPortAddressWaitBlock(): pdTRUE if woken, pdFALSE on timeout. uxPortAddressWake(): the
  *         number of tasks notified.
  */
-        void vPortAddressWaitPrepare( const void * pvAddress ) /* PRIVILEGED_FUNCTION */;
+        void vPortAddressWaitPrepare( const void * pvAddress,
+                                      PortAddressWaitCounter_t * pxCounter ) /* PRIVILEGED_FUNCTION */;
         BaseType_t xPortAddressWaitBlock( TickType_t xTicksToWait ) /* PRIVILEGED_FUNCTION */;
         UBaseType_t uxPortAddressWake( const void * pvAddress ) /* PRIVILEGED_FUNCTION */;
 
