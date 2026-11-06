@@ -319,6 +319,24 @@ void vPortCleanUpTCB( void * pxTCB,
  * defines it as a ( void ) no-op when no port did, so it is set in *every* build. */
 #define portCLEAN_UP_TCB_HOOK    1
 
+/* Task lineage: every task records the creation serial of the task that created it, as the MPU
+ * variant does in vPortStoreTaskMPUSettings(). The serial is the kernel's own uxTCBNumber -- one
+ * counter, bumped for every task created and never handed out twice until it wraps -- and the
+ * creator's is kept in uxTaskNumber, which nothing in the kernel reads (vTaskSetTaskNumber() would
+ * overwrite it). prvAddNewTaskToReadyList() expands this in its critical section, after the counter
+ * is set and while the creator is still the running task on this core; before the scheduler runs
+ * there is no creator and the field stays 0. Both fields exist only with configUSE_TRACE_FACILITY;
+ * without it there is no lineage, and portTASK_LINEAGE stays undefined so a consumer can tell. */
+#if defined( configUSE_TRACE_FACILITY ) && ( configUSE_TRACE_FACILITY == 1 )
+
+    #define portSETUP_TCB( pxTCB )                                                                     \
+    ( ( pxTCB )->uxTaskNumber = ( xSchedulerRunning != pdFALSE ) ?                                     \
+                                ( ( const TCB_t * ) xTaskGetCurrentTaskHandle() )->uxTCBNumber : 0U )
+
+    #define portTASK_LINEAGE    1
+
+#endif
+
 /* *INDENT-OFF* */
 #ifdef __cplusplus
     }

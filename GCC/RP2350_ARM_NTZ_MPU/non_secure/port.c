@@ -3495,6 +3495,34 @@ BaseType_t xPortIsInsideInterrupt( void )
     }
 /*-----------------------------------------------------------*/
 
+/* See portmacrocommon.h. The same critical section as uxPortCountChildren() and every list write. */
+    void vPortReparentChildren( uint32_t ulFromSerial,
+                                uint32_t ulToSerial ) PRIVILEGED_FUNCTION;
+
+    void vPortReparentChildren( uint32_t ulFromSerial,
+                                uint32_t ulToSerial ) /* PRIVILEGED_FUNCTION */
+    {
+        xMPU_SETTINGS * pxSettings;
+
+        if( ulFromSerial == 0UL )
+        {
+            return;
+        }
+
+        taskENTER_CRITICAL();
+        {
+            for( pxSettings = pxPortTaskSettingsList; pxSettings != NULL; pxSettings = pxSettings->pxNextTaskSettings )
+            {
+                if( pxSettings->ulParentSerial == ulFromSerial )
+                {
+                    pxSettings->ulParentSerial = ulToSerial;
+                }
+            }
+        }
+        taskEXIT_CRITICAL();
+    }
+/*-----------------------------------------------------------*/
+
 #endif /* #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) ) */
 /*-----------------------------------------------------------*/
 

@@ -133,6 +133,27 @@
                                                uint32_t ulParentSerial,
                                                TickType_t xSettleTicks ) PRIVILEGED_FUNCTION;
 
+/**
+ * @brief One task created by the task with serial @p ulParentSerial that a delete may still claim.
+ *
+ * The search half of deleting a task's whole lineage: the caller deletes what this returns, hands the
+ * dead task's children to the lineage's root with vPortReparentChildren(), and asks again until NULL.
+ * Serials are never reused, so the children of a task already gone are still recognised by its serial.
+ *
+ * Skipped: a task marked for deletion (PENDING or CLAIMED) -- it is on its way out, and offering it
+ * again would only spend another settle budget on it -- and a privileged task while the calling task
+ * is unprivileged, which MPU_xPortTaskDeleteSettled() would refuse.
+ *
+ * @param ulParentSerial The creator's serial; 0 finds nothing.
+ * @param pulSerial Out, when a task is found: its serial, for MPU_xPortTaskDeleteSettled().
+ *
+ * @return The task's external handle, or NULL.
+ *
+ * @note Privileged callers only. One walk of the kernel object pool in a critical section.
+ */
+        TaskHandle_t MPU_xPortTaskFindChild( uint32_t ulParentSerial,
+                                             uint32_t * pulSerial ) PRIVILEGED_FUNCTION;
+
     #endif /* INCLUDE_vTaskDelete */
 
     #if ( portKERNEL_OBJECT_POOL_STATS == 1 )

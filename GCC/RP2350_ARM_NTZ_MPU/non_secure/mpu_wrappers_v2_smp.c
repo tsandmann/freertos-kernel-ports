@@ -183,6 +183,13 @@
         TaskHandle_t xInternalTaskHandle = NULL;
         int32_t lIndex;
 
+        /* NULL names the calling task to every caller of this helper, and it resolves to itself.
+         * MPU_GetIndexForTaskHandle() below asserts on it. */
+        if( xTask == NULL )
+        {
+            return NULL;
+        }
+
         lIndex = ( int32_t ) xTask;
 
         if( IS_EXTERNAL_INDEX_VALID( lIndex ) != pdFALSE )
@@ -1151,6 +1158,53 @@
             }
 
             return pdFAIL;
+        }
+
+/*-----------------------------------------------------------*/
+
+/* See mpu_wrappers_smp.h. The pool rather than the port's settings list: what the caller needs is an
+ * external handle, and only the pool index is one. One walk in a critical section, the same that every
+ * claim takes, so a task found here is neither half created nor half released. */
+        TaskHandle_t MPU_xPortTaskFindChild( uint32_t ulParentSerial,
+                                             uint32_t * pulSerial ) /* PRIVILEGED_FUNCTION */
+        {
+            TaskHandle_t xFound = NULL;
+            TaskHandle_t xInternalTaskHandle;
+            const xMPU_SETTINGS * pxSettings;
+            BaseType_t xCallerPrivileged;
+            int32_t lIndex;
+
+            if( ulParentSerial == 0UL )
+            {
+                return NULL; /* 0 is "no creator", which every kernel task has */
+            }
+
+            taskENTER_CRITICAL();
+            {
+                xCallerPrivileged = ( ( xTaskGetMPUSettings( NULL )->ulTaskFlags & portTASK_IS_PRIVILEGED_FLAG ) != 0UL ) ? pdTRUE : pdFALSE;
+
+                for( lIndex = 0; ( lIndex < ( int32_t ) configPROTECTED_KERNEL_OBJECT_POOL_SIZE ) && ( xFound == NULL ); lIndex++ )
+                {
+                    xInternalTaskHandle = MPU_GetTaskHandleAtIndex( lIndex );
+
+                    if( xInternalTaskHandle != NULL )
+                    {
+                        pxSettings = xTaskGetMPUSettings( xInternalTaskHandle );
+
+                        /* The claim's privilege rule, so a task it would refuse is never offered. */
+                        if( ( pxSettings->ulParentSerial == ulParentSerial ) &&
+                            ( pxSettings->ulDeletePending == 0UL ) &&
+                            ( ( ( pxSettings->ulTaskFlags & portTASK_IS_PRIVILEGED_FLAG ) == 0UL ) || ( xCallerPrivileged != pdFALSE ) ) )
+                        {
+                            *pulSerial = pxSettings->ulTaskSerial;
+                            xFound = ( TaskHandle_t ) CONVERT_TO_EXTERNAL_INDEX( lIndex );
+                        }
+                    }
+                }
+            }
+            taskEXIT_CRITICAL();
+
+            return xFound;
         }
 
     #endif /* INCLUDE_vTaskDelete */

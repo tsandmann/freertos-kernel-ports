@@ -300,6 +300,14 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     `vPortUnlinkTaskSettings()` for a deleted task -- never below 0, and copies the count to the mirror
     after every change. The caller decides what a counter stands for; the port only counts. 
     Depends on steps 12 and 15.
+17. **Task lineage for a whole-lineage delete** — both variants. The plain port's `portmacro.h`
+    gains `portSETUP_TCB()`, which `prvAddNewTaskToReadyList()` expands in its critical section while
+    the creator is still the running task: the creator's `uxTCBNumber` goes into the new task's
+    `uxTaskNumber`, the kernel's unread trace field, so the plain port keeps the same record the MPU
+    variant keeps in `ulParentSerial` -- only with `configUSE_TRACE_FACILITY`, which both fields need.
+    The MPU variant gains `MPU_xPortTaskFindChild()` and `vPortReparentChildren()`. Together they let 
+    the consumer delete a lineage without remembering it: delete, hand the dead task's children to the
+    root, search again. Depends on steps 11 and 14 for the claim and its PENDING mark.
 
 Fork tags are `<kernel version>_<fork revision>`: a rebase onto a newer upstream bumps the suffix, a
 kernel-pin move changes the prefix and restarts the suffix.

@@ -571,6 +571,18 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  */
         UBaseType_t uxPortCountChildren( uint32_t ulParentSerial ) /* PRIVILEGED_FUNCTION */;
 
+/**
+ * @brief Record @p ulToSerial as the creator of every task whose creator has serial @p ulFromSerial.
+ *
+ * For deleting a whole lineage without remembering it: before a task of the lineage is gone for good,
+ * its children are handed to the lineage's root, which is the one serial the deleter keeps. Rewrites
+ * nothing else; @p ulFromSerial 0 is ignored, since every kernel task has no creator.
+ *
+ * Privileged callers only. One walk of the task list in a critical section.
+ */
+        void vPortReparentChildren( uint32_t ulFromSerial,
+                                    uint32_t ulToSerial ) /* PRIVILEGED_FUNCTION */;
+
     #endif
 
 #endif /* configENABLE_MPU == 1 */
