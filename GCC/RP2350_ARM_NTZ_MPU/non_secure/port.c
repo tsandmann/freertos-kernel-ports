@@ -1022,6 +1022,11 @@ static void prvTaskExitError( void )
             extern uint32_t __privileged_sram_end__[];
         #endif /* defined( __ARMCC_VERSION ) */
 
+        #if ( configENABLE_UNPRIVILEGED_READ_ONLY_RAM == 1 )
+            extern uint32_t __unprivileged_ro_ram_start__[];
+            extern uint32_t __unprivileged_ro_ram_end__[];
+        #endif
+
         /* __syscalls_flash_end__ and __unprivileged_flash_start__ are not declared here.
          * The merged region below runs from the first of the two sections to the last
          * byte of the second, so the boundary between them is never read - the linker fragment
@@ -1087,6 +1092,29 @@ static void prvTaskExitError( void )
             portMPU_RLAR_REG = ( ( ( uint32_t ) __privileged_sram_end__ ) & portMPU_RLAR_ADDRESS_MASK ) |
                                ( portMPU_RLAR_ATTR_INDEX0 ) |
                                ( portMPU_RLAR_REGION_ENABLE );
+
+            /* RAM every task may read and none may write while the MPU is on (item 4 of the region
+             * list in portmacrocommon.h). An empty run -- the end symbol one below the start --
+             * leaves the region disabled, as does configENABLE_UNPRIVILEGED_READ_ONLY_RAM == 0;
+             * written either way, so that nothing a previous image left in the register survives. */
+            portMPU_RNR_REG = portUNPRIVILEGED_READ_ONLY_RAM_REGION;
+            #if ( configENABLE_UNPRIVILEGED_READ_ONLY_RAM == 1 )
+                if( ( uint32_t ) __unprivileged_ro_ram_end__ > ( uint32_t ) __unprivileged_ro_ram_start__ )
+                {
+                    portMPU_RBAR_REG = ( ( ( uint32_t ) __unprivileged_ro_ram_start__ ) & portMPU_RBAR_ADDRESS_MASK ) |
+                                       ( portMPU_REGION_NON_SHAREABLE ) |
+                                       ( portMPU_REGION_READ_ONLY ) |
+                                       ( portMPU_REGION_EXECUTE_NEVER );
+                    portMPU_RLAR_REG = ( ( ( uint32_t ) __unprivileged_ro_ram_end__ ) & portMPU_RLAR_ADDRESS_MASK ) |
+                                       ( portMPU_RLAR_ATTR_INDEX0 ) |
+                                       ( portMPU_RLAR_REGION_ENABLE );
+                }
+                else
+            #endif /* configENABLE_UNPRIVILEGED_READ_ONLY_RAM */
+            {
+                portMPU_RBAR_REG = 0UL;
+                portMPU_RLAR_REG = 0UL;
+            }
 
             /* Enable mem fault. */
             portSCB_SYS_HANDLER_CTRL_STATE_REG |= portSCB_MEM_FAULT_ENABLE_BIT;
@@ -2945,7 +2973,7 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                  * is not one of the task's own regions.
                  *
                  * The loop above walks xRegionsSettings[] only, i.e. the regions configured per
-                 * task. The three regions prvSetupMPU() programs globally are invisible to it, and
+                 * task. The regions prvSetupMPU() programs globally are invisible to it, and
                  * one of them -- portUNPRIVILEGED_FLASH_REGION -- is portMPU_REGION_READ_ONLY, so
                  * the MPU already lets an unprivileged task read every byte of it. Refusing a
                  * pointer into it here is therefore a false negative: the caller can memcpy the

@@ -24,6 +24,21 @@ What differs from the sibling port:
    no gain, and the extra privileged flash breaks the hot path's XIP cache arrangement.
  * `portasm.c`: `PendSV_Handler()` skips the MPU reprogramming when `vTaskSwitchContext()` hands
    back the task that was just switched out -- the MPU still holds its regions.
+ * `portmacrocommon.h` / `port.c` / `portasm.c`: **the region layout**. Fixed regions 0-3
+   (`prvSetupMPU()`): syscall plus unprivileged flash, the Non-secure SIO mirror, privileged SRAM,
+   and the read-only RAM below; then the task's stack as region 4 and three configurable regions
+   5-7. The stack region sits at a multiple of four so that it and the configurable regions are one
+   block in the TCB and one `MPU_RBAR_A1..A3` alias burst in both restore paths -- the alias index
+   replaces the low two bits of `MPU_RNR`, so a burst from any other RNR overwrites fixed regions.
+ * `portmacrocommon.h` / `port.c` / `portasm.c`: **read-only RAM for every task**, opt-in through
+   `configENABLE_UNPRIVILEGED_READ_ONLY_RAM`. Fixed region 3 covers
+   `__unprivileged_ro_ram_start__ .. __unprivileged_ro_ram_end__` (the last byte; an empty run
+   leaves it disabled) read only for both privilege levels, for state that unprivileged code reads
+   and that no task may write. Armv8-M has no "privileged write, unprivileged read" encoding, so the
+   RAM is written only with the MPU off: both restore paths call the consumer's
+   `vApplicationUnprivilegedReadOnlyRamHook()` after programming the incoming task's regions and
+   before enabling the MPU -- at the first task on each core and on every switch to a different task.
+   Handler mode, interrupts enabled, no access to the MPU; it has to stay a handful of stores.
  * `port.c` / `portmacro.h`: `vApplicationInvalidSVCHook()` -- called from the `default:` branch of
    `vPortSVCHandler_C()` with the SVC number and the caller's PC. The weak default in `port.c` does
    nothing; a consumer overrides it to make a stray SVC loud in a release build, where
@@ -86,7 +101,7 @@ What differs from the sibling port:
    deliberately not reported -- it describes the *parent's* stack.
  * `port.c`: `xPortIsAuthorizedToAccessBuffer()` also grants **read-only access to the unprivileged
    flash**. Upstream walks the calling task's own `xRegionsSettings[]` and nothing else, so it never
-   sees the three regions `prvSetupMPU()` programs globally -- one of which is read-only *for both
+   sees the regions `prvSetupMPU()` programs globally -- one of which is read-only *for both
    privilege levels* and covers `.rodata`. Refusing a pointer into it is a false negative: the
    caller can copy the same bytes into its own buffer and pass that, so the check buys a copy rather
    than isolation, and whether a `const` argument arrives as the caller's pointer or as a copy can
@@ -143,7 +158,8 @@ What differs from the sibling port:
 
 The linker script needs to export `__privileged_functions_start__/_end__`,
 `__syscalls_flash_start__/_end__`, `__unprivileged_flash_start__/_end__` and
-`__privileged_sram_start__/_end__`; `pico-framework/linker/mpu/` in pico-frtos provides them as
+`__privileged_sram_start__/_end__`, with `configENABLE_UNPRIVILEGED_READ_ONLY_RAM` also
+`__unprivileged_ro_ram_start__/_end__`; `pico-framework/linker/mpu/` in pico-frtos provides them as
 pico-sdk linker-script overrides. See `pico-frtos/docs/mpu-port.md`.
 
 Everything below applies to both ports.
@@ -192,7 +208,7 @@ two privilege levels:
 #define configUSE_MPU_WRAPPERS_V1               0
 #define configENABLE_TRUSTZONE                  0
 #define configRUN_FREERTOS_SECURE_ONLY          1
-/* Cortex-M33: 8 regions, 3 of them taken by prvSetupMPU(), 1 by the task's stack, 4 configurable per task. */
+/* Cortex-M33: 8 regions, 4 of them fixed by prvSetupMPU(), 1 for the task's stack, 3 configurable per task. */
 #define configTOTAL_MPU_REGIONS                 8
 #define configSYSTEM_CALL_STACK_SIZE            128
 #define configPROTECTED_KERNEL_OBJECT_POOL_SIZE 64

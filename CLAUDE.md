@@ -308,6 +308,12 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     The MPU variant gains `MPU_xPortTaskFindChild()` and `vPortReparentChildren()`. Together they let 
     the consumer delete a lineage without remembering it: delete, hand the dead task's children to the
     root, search again. Depends on steps 11 and 14 for the claim and its PENDING mark.
+18. **Read-only RAM region and the one-burst layout** — MPU variant only. Fixed region 3 is
+    `portUNPRIVILEGED_READ_ONLY_RAM_REGION`, read only for both levels; the stack region moves to 4 and
+    the configurable regions to 5-7, so both restore paths program the per-task block in one alias 
+    burst from RNR = 4. Both paths call `vApplicationUnprivilegedReadOnlyRamHook()` with the MPU off,
+    after the bursts and before the enable -- the only moment that RAM is writable. 
+    Independent of the other steps except for the restore-path shape of step 10.
 
 Fork tags are `<kernel version>_<fork revision>`: a rebase onto a newer upstream bumps the suffix, a
 kernel-pin move changes the prefix and restarts the suffix.

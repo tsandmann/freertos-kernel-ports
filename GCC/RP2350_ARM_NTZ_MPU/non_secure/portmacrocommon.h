@@ -143,6 +143,15 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
     #define configTOTAL_MPU_REGIONS    ( 8UL )
 #endif
 
+/* 1: fixed region portUNPRIVILEGED_READ_ONLY_RAM_REGION covers the RAM between
+ * __unprivileged_ro_ram_start__ and __unprivileged_ro_ram_end__ (the last byte), read only for
+ * both privilege levels while the MPU is on. The consumer then defines
+ * vApplicationUnprivilegedReadOnlyRamHook(), the one place that RAM is written -- see item 4 of
+ * the region list below. 0: the region stays disabled. */
+#ifndef configENABLE_UNPRIVILEGED_READ_ONLY_RAM
+    #define configENABLE_UNPRIVILEGED_READ_ONLY_RAM    0
+#endif
+
 /* MPU regions.
  *
  * 1. Upstream describes the syscalls flash and the unprivileged flash with two regions although
@@ -172,12 +181,26 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  *    privileged flash. What is given up is the read-only half, i.e. privileged code may now write
  *    to privileged flash; on XIP flash a store cannot program anything, so what is lost is a
  *    diagnostic (a clean MemManage naming the address), not a protection.
+ *
+ * 4. Read-only RAM for every task (configENABLE_UNPRIVILEGED_READ_ONLY_RAM): state that
+ *    unprivileged code has to read and no task may write -- one task forging it would steer
+ *    another. ARMv8-M has no "privileged write, unprivileged read" encoding, so the region is read
+ *    only for both levels and the RAM is written only while the MPU is off: both restore paths
+ *    call vApplicationUnprivilegedReadOnlyRamHook() between programming the incoming task's
+ *    regions and enabling the MPU again, i.e. on every switch to a different task and at the first
+ *    task on each core. The hook runs in handler mode with interrupts enabled and the MPU off,
+ *    and has to stay short: every interrupt it lets in runs unprotected.
+ *
+ * The stack region sits at 4 so that it and the configurable regions form one block of four at an
+ * RNR that is a multiple of four, which the restore paths program in a single alias burst (see the
+ * comment there).
  */
 #define portUNPRIVILEGED_FLASH_REGION                 ( 0UL ) /* syscalls flash included, see above */
 #define portUNPRIVILEGED_SIO_NONSEC_REGION            ( 1UL )
 #define portPRIVILEGED_RAM_REGION                     ( 2UL )
-#define portSTACK_REGION                              ( 3UL )
-#define portFIRST_CONFIGURABLE_REGION                 ( 4UL )
+#define portUNPRIVILEGED_READ_ONLY_RAM_REGION         ( 3UL )
+#define portSTACK_REGION                              ( 4UL )
+#define portFIRST_CONFIGURABLE_REGION                 ( 5UL )
 #define portLAST_CONFIGURABLE_REGION                  ( configTOTAL_MPU_REGIONS - 1UL )
 #define portNUM_CONFIGURABLE_REGIONS                  ( ( portLAST_CONFIGURABLE_REGION - portFIRST_CONFIGURABLE_REGION ) + 1 )
 #define portTOTAL_NUM_REGIONS                         ( portNUM_CONFIGURABLE_REGIONS + 1 )       /* Plus one to make space for the stack region. */
@@ -460,6 +483,22 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  */
     struct xMEMORY_REGION;
     void vPortGetCurrentTaskMPURegions( struct xMEMORY_REGION * pxRegions ) /* PRIVILEGED_FUNCTION */;
+
+    #if ( configENABLE_UNPRIVILEGED_READ_ONLY_RAM == 1 )
+
+/**
+ * @brief Write the read-only RAM for the task this core is switching to (consumer-provided).
+ *
+ * Called by both restore paths on the core that switches, with the MPU off, after the incoming
+ * task's regions are programmed and before the MPU is enabled again: at the first task on each core
+ * and on every switch to a different task, not when the same task comes back. Handler mode,
+ * interrupts enabled. May use r0-r3, r12 and lr freely and must preserve the rest (AAPCS); must
+ * not touch the MPU and should be a handful of stores -- every interrupt taken meanwhile runs with
+ * the MPU off.
+ */
+        void vApplicationUnprivilegedReadOnlyRamHook( void );
+
+    #endif
 
     #if ( ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) && defined( configPICO_ADDRESS_WAIT_NOTIFY_INDEX ) )
 
