@@ -414,6 +414,15 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
     {
         uint32_t ulMAIR0;                                              /**< MAIR0 for the task containing attributes for all the 4 per task regions. */
         MPURegionSettings_t xRegionsSettings[ portTOTAL_NUM_REGIONS ]; /**< Settings for the per task regions. */
+
+/* RP2350 fork: which encoding of the regions above this is. vPortStoreTaskMPUSettings() gives every
+ * store a new number from one counter that only counts up, both at creation and when
+ * vTaskAllocateMPURegions() changes the regions later; a restore path programs the MPU only when the
+ * number differs from the one it last programmed on that core (ulPortProgrammedRegionGeneration[] in
+ * port.c). A number rather than a TCB comparison, because a TCB address comes back for the next task
+ * and a task's own address does not change when its regions do. Read by PendSV_Handler() at the
+ * offset portMPU_SETTINGS_REGION_GENERATION_OFFSET. */
+        uint32_t ulRegionGeneration;
         uint32_t ulContext[ MAX_CONTEXT_SIZE + portDCP_CONTEXT_SIZE ];
         uint32_t ulTaskFlags;
 
@@ -439,7 +448,7 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
         #if ( configUSE_MPU_WRAPPERS_V1 == 0 )
             xSYSTEM_CALL_STACK_INFO xSystemCallStackInfo;
             #if ( configENABLE_ACCESS_CONTROL_LIST == 1 )
-                uint32_t ulAccessControlList[ ( configPROTECTED_KERNEL_OBJECT_POOL_SIZE / portACL_ENTRY_SIZE_BITS ) + 1 ];
+                uint32_t ulAccessControlList[ ( configPROTECTED_KERNEL_OBJECT_POOL_SIZE + portACL_ENTRY_SIZE_BITS - 1U ) / portACL_ENTRY_SIZE_BITS ];
 
 /* Every task's settings on one list, linked in vPortStoreTaskMPUSettings()'s creation call and
  * unlinked from portCLEAN_UP_TCB(). What vPortRevokeAccessToKernelObjectFromAllTasks() walks when a
@@ -468,8 +477,21 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * ulTaskFlags, which the task itself rewrites on every system call: the deleter runs on the other
  * core, and a read-modify-write of a shared word would lose one side's update. */
             uint32_t ulDeletePending;
+
+/* The task's external handle -- its kernel object pool index plus one -- once a lookup has found it,
+ * 0 until then. A cache, filled by the first lookup that scans the pool for this task and checked
+ * against the pool on every later one, so a stale or forged value is never taken on trust. It never
+ * goes stale in practice: a task keeps its slot until it is deleted, and a TCB is zeroed when it is
+ * created, so a task that inherits a dead one's address starts at 0. See prvPortTaskExternalIndex() in
+ * mpu_wrappers_v2_smp.c and xPortGetCurrentTaskExternalHandle(). */
+            uint32_t ulExternalHandle;
         #endif
     } xMPU_SETTINGS;
+
+/* Where PendSV_Handler() finds xMPU_SETTINGS::ulRegionGeneration, counted from the start of the TCB:
+ * xMPUSettings is the TCB's second member, behind pxTopOfStack -- the same assumption every restore
+ * path makes when it reads MAIR0 at TCB + 4. */
+    #define portMPU_SETTINGS_REGION_GENERATION_OFFSET    ( 4U + __builtin_offsetof( xMPU_SETTINGS, ulRegionGeneration ) )
 
 /**
  * @brief Read back the calling task's configurable MPU regions in MemoryRegion_t form.
@@ -542,6 +564,46 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
     #endif
 
     #if ( configUSE_MPU_WRAPPERS_V1 == 0 )
+
+        struct tskTaskControlBlock;
+
+/**
+ * @brief xTaskGetCurrentTaskHandle() for an unprivileged caller, without the SVC where possible.
+ *
+ * The unprivileged branch of MPU_xTaskGetCurrentTaskHandle() branches here instead of raising the
+ * system call. The weak default in mpu_wrappers_v2_asm.c branches on to
+ * MPU_xTaskGetCurrentTaskHandleSystemCall(), i.e. it is the system call. A consumer that keeps the
+ * task's handle somewhere an unprivileged task may read and no task may write -- the read-only RAM
+ * that vApplicationUnprivilegedReadOnlyRamHook() writes, say -- overrides it and answers from there;
+ * whenever it cannot tell the answer, it calls MPU_xTaskGetCurrentTaskHandleSystemCall() and
+ * returns what that returns.
+ *
+ * Entered with CONTROL.nPRIV set, which includes a handler that interrupted an unprivileged task;
+ * an override has to tell that case apart itself. A plain function as far as its caller is
+ * concerned: AAPCS, result in r0. An override is reached only from assembly, so under LTO it needs
+ * `used` and `externally_visible`.
+ */
+        struct tskTaskControlBlock * xApplicationUnprivilegedGetCurrentTaskHandle( void );
+
+/**
+ * @brief The system call behind xTaskGetCurrentTaskHandle(), as a function of its own.
+ *
+ * Lies in the system call section and does nothing but raise the SVC, so it may be called from
+ * unprivileged code anywhere. For an override of xApplicationUnprivilegedGetCurrentTaskHandle().
+ */
+        struct tskTaskControlBlock * MPU_xTaskGetCurrentTaskHandleSystemCall( void ) /* __attribute__( ( naked ) ) FREERTOS_SYSTEM_CALL */;
+
+/**
+ * @brief The running task's external handle, if a lookup has found it already; NULL otherwise.
+ *
+ * Reads xMPU_SETTINGS::ulExternalHandle of the task on this core and nothing else -- no pool scan,
+ * which makes it short enough for vApplicationUnprivilegedReadOnlyRamHook(). NULL until the task
+ * has asked for its handle once through MPU_xTaskGetCurrentTaskHandle().
+ *
+ * Privileged callers only, with the task unable to move to the other core while it runs: handler
+ * mode, or interrupts masked.
+ */
+        struct tskTaskControlBlock * xPortGetCurrentTaskExternalHandle( void ) /* PRIVILEGED_FUNCTION */;
 
 /* For the task delete claim in mpu_wrappers_v2_smp.c only, inside its critical section: wakes an
  * address wait and a pico_sync wait of xTask (an internal handle), so that a task a deleter waits for
@@ -650,6 +712,43 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
 #define portSVC_RAISE_PRIVILEGE            131
 #define portSVC_SYSTEM_CALL_EXIT           132
 #define portSVC_YIELD                      133
+/*-----------------------------------------------------------*/
+
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+/**
+ * @brief A refused SVC, RP2350 fork.
+ *
+ * An SVC the port refuses does not return behind the svc instruction: whatever follows it there is
+ * the next naked wrapper or code that assumes the call happened. The handler points the stacked frame
+ * at vPortRejectedSystemCall() instead -- r0 the SVC number, r1 one of the reasons below, xPSR plain
+ * Thumb state -- and that stub is a single "udf #portREJECTED_SYSTEM_CALL_UDF". The task therefore
+ * takes a usage fault at a known address, and the consumer's fault handler decides what follows,
+ * exactly as for any other fault of the task. The stub lies in the system call section, so an
+ * unprivileged task can execute it. A refused SVC taken in handler mode returns there too and
+ * faults in handler mode.
+ *
+ * What is refused, and which reason it carries: vSystemCallEnter() refuses a call from handler mode
+ * or the main stack (HANDLER_MODE), from outside the system call section (ORIGIN), inside another
+ * system call (NESTED), with no implementation behind the number (NO_IMPLEMENTATION) or without a
+ * system call stack (NO_STACK); ulSystemCallExit() an exit SVC not raised from privileged code
+ * (ORIGIN) or outside a system call (NOT_IN_SYSTEM_CALL). vPortSVCHandler_C() refuses
+ * portSVC_START_SCHEDULER not raised from privileged code (ORIGIN) and an unknown number
+ * (UNKNOWN_NUMBER) -- both only from an unprivileged thread; for privileged code it keeps ignoring
+ * the first and hands the second to vApplicationInvalidSVCHook().
+ */
+    #define portREJECTED_SYSTEM_CALL_UDF                     ( 0x5c )
+    #define portSYSTEM_CALL_REJECTED_NO_IMPLEMENTATION       ( 1UL )
+    #define portSYSTEM_CALL_REJECTED_NO_STACK                ( 2UL )
+    #define portSYSTEM_CALL_REJECTED_NESTED                  ( 3UL )
+    #define portSYSTEM_CALL_REJECTED_ORIGIN                  ( 4UL )
+    #define portSYSTEM_CALL_REJECTED_HANDLER_MODE            ( 5UL )
+    #define portSYSTEM_CALL_REJECTED_UNKNOWN_NUMBER          ( 6UL )
+    #define portSYSTEM_CALL_REJECTED_NOT_IN_SYSTEM_CALL      ( 7UL )
+
+    void vPortRejectedSystemCall( void ) /* __attribute__( ( naked ) ) FREERTOS_SYSTEM_CALL */;
+
+#endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 /*-----------------------------------------------------------*/
 
 /**

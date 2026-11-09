@@ -92,15 +92,20 @@
  * and every portDISABLE_INTERRUPTS() pays a bl into flash plus the return. They are written that way
  * for the MPU build, where they must live in the privileged_functions section -- an inline copy
  * would land in whatever section its caller sits in, and an unprivileged caller's "msr basepri" is
- * silently ignored by the hardware, so the critical section would simply not happen. This port
- * therefore keeps the inline copies only for the non-MPU build, where the sibling port
- * (RP2350_ARM_NTZ) is the reference and the call buys nothing; with configENABLE_MPU == 1 the
- * out-of-line portasm.c versions from portmacrocommon.h are used unchanged.
+ * silently ignored by the hardware, so the critical section would simply not happen. Out of line, the
+ * same caller faults on the call instead.
  *
- * Inlining them into the kernel's and the port's own sources only -- privileged code throughout,
- * so the objection above does not apply there -- is not worth it.
+ * That objection holds for code that may run unprivileged, and the kernel's and the port's own
+ * translation units are not such code: the consumer's linker script places their functions in
+ * privileged flash, which an unprivileged task cannot execute. The one exception, prvTaskExitError(),
+ * calls ulSetInterruptMask() by name for exactly this reason. Those
+ * units, and only those, define MPU_WRAPPERS_INCLUDED_FROM_API_FILE while they include the kernel
+ * headers, so they get the inline copies, as the non-MPU build does everywhere; every other unit
+ * keeps the out-of-line portasm.c versions. That covers vTaskEnterCritical() and its siblings in
+ * tasks.c, where most critical sections end up. A consumer unit that defines the macro for itself
+ * gets the inline copies too, and must then never run unprivileged.
  * Same instructions and the same barriers as portasm.c, only without the call. */
-#if ( configENABLE_MPU == 0 )
+#if ( configENABLE_MPU == 0 ) || defined( MPU_WRAPPERS_INCLUDED_FROM_API_FILE )
 
 portFORCE_INLINE static uint32_t ulPortSetInterruptMaskInline( void )
 {
@@ -132,14 +137,14 @@ portFORCE_INLINE static void vPortClearInterruptMaskInline( uint32_t ulMask )
     );
 }
 
-#else /* configENABLE_MPU == 0 */
+#else /* ( configENABLE_MPU == 0 ) || defined( MPU_WRAPPERS_INCLUDED_FROM_API_FILE ) */
 
-/* The MPU build routes both through the out-of-line portasm.c versions, which portmacrocommon.h
- * already declares as PRIVILEGED_FUNCTIONs. */
+/* Code that may run unprivileged routes both through the out-of-line portasm.c versions, which
+ * portmacrocommon.h already declares as PRIVILEGED_FUNCTIONs. */
     #define ulPortSetInterruptMaskInline()          ulSetInterruptMask()
     #define vPortClearInterruptMaskInline( state )  vClearInterruptMask( state )
 
-#endif /* configENABLE_MPU == 0 */
+#endif /* ( configENABLE_MPU == 0 ) || defined( MPU_WRAPPERS_INCLUDED_FROM_API_FILE ) */
 
 #define portSET_INTERRUPT_MASK()        ulPortSetInterruptMaskInline()
 #define portCLEAR_INTERRUPT_MASK(state) vPortClearInterruptMaskInline( state )
@@ -411,8 +416,9 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
  * to halt or count. Runs in handler mode at the SVC's priority, with the SVC number and the stacked
  * PC of the caller.
  *
- * Only the default: branch reports. A system call refused by vSystemCallEnter() (raised from outside
- * the system call section, re-entered, disabled) takes a different path and stays silent. */
+ * Only for privileged code and handler mode. An unprivileged task's unknown number, and every system
+ * call vSystemCallEnter() or ulSystemCallExit() refuses, does not come here: the SVC returns into
+ * vPortRejectedSystemCall() and faults the task (portREJECTED_SYSTEM_CALL_UDF in portmacrocommon.h). */
 #if ( configENABLE_MPU == 1 )
 
     /* No PRIVILEGED_FUNCTION here, for the reason given at vPortCleanUpTCB() above. */

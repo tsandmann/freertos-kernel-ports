@@ -60,7 +60,8 @@
  * handed a pool index it silently dereferences a small integer and returns nonsense rather than
  * failing. Anything reaching past the wrapper layer has to resolve the handle first.
  *
- * Accepts both spellings (pool index and raw TCB pointer -- upstream leaks the latter in places) and
+ * Accepts both spellings (pool index and raw TCB pointer -- MPU_uxPortGetSystemState() hands out the
+ * latter) and
  * returns NULL for anything that is neither.
  */
     TaskHandle_t MPU_xPortResolveTaskHandle( TaskHandle_t xTask ) PRIVILEGED_FUNCTION;

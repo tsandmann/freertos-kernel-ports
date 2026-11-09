@@ -687,10 +687,14 @@
 
         TaskHandle_t MPU_xTaskGetCurrentTaskHandle( void ) /* __attribute__ (( naked )) FREERTOS_SYSTEM_CALL */
         {
+            /* RP2350 fork: the unprivileged branch goes through xApplicationUnprivilegedGetCurrentTaskHandle()
+             * (portmacrocommon.h), which a consumer may answer without the SVC; its weak default
+             * below is the SVC. */
             __asm volatile
             (
                 " .syntax unified                                       \n"
                 " .extern MPU_xTaskGetCurrentTaskHandleImpl             \n"
+                " .extern xApplicationUnprivilegedGetCurrentTaskHandle  \n"
                 "                                                       \n"
                 " push {r0}                                             \n"
                 " mrs r0, control                                       \n"
@@ -700,9 +704,42 @@
                 " MPU_xTaskGetCurrentTaskHandle_Priv:                   \n"
                 "     b MPU_xTaskGetCurrentTaskHandleImpl               \n"
                 " MPU_xTaskGetCurrentTaskHandle_Unpriv:                 \n"
+                "     b xApplicationUnprivilegedGetCurrentTaskHandle    \n"
+                "                                                       \n"
+                ::: "memory"
+            );
+        }
+
+/*-----------------------------------------------------------*/
+
+/* RP2350 fork: the SVC behind xTaskGetCurrentTaskHandle(), as a function of its own -- see
+ * portmacrocommon.h. The exit returns to the caller's lr, so the single instruction is the body. */
+        TaskHandle_t MPU_xTaskGetCurrentTaskHandleSystemCall( void ) __attribute__( ( naked ) ) FREERTOS_SYSTEM_CALL;
+
+        TaskHandle_t MPU_xTaskGetCurrentTaskHandleSystemCall( void ) /* __attribute__ (( naked )) FREERTOS_SYSTEM_CALL */
+        {
+            __asm volatile
+            (
+                " .syntax unified                                       \n"
                 "     svc %0                                            \n"
                 "                                                       \n"
                 : : "i" ( SYSTEM_CALL_xTaskGetCurrentTaskHandle ) : "memory"
+            );
+        }
+
+/*-----------------------------------------------------------*/
+
+/* RP2350 fork: the weak default, i.e. no answer without the SVC. */
+        TaskHandle_t xApplicationUnprivilegedGetCurrentTaskHandle( void ) __attribute__( ( naked, weak ) ) FREERTOS_SYSTEM_CALL;
+
+        TaskHandle_t xApplicationUnprivilegedGetCurrentTaskHandle( void ) /* __attribute__ (( naked, weak )) FREERTOS_SYSTEM_CALL */
+        {
+            __asm volatile
+            (
+                " .syntax unified                                       \n"
+                " .extern MPU_xTaskGetCurrentTaskHandleSystemCall       \n"
+                "     b MPU_xTaskGetCurrentTaskHandleSystemCall         \n"
+                ::: "memory"
             );
         }
 

@@ -85,7 +85,9 @@ target_compile_definitions(FreeRTOS-Kernel INTERFACE
 # ((externally_visible)) would mean patching the vendored kernel's mpu_wrappers_v2.c.
 file(READ ${CMAKE_CURRENT_LIST_DIR}/non_secure/mpu_wrappers_v2_asm.c _mpu_wrappers_asm_source)
 string(REGEX MATCHALL "MPU_[A-Za-z0-9_]*Impl" _mpu_asm_referenced_symbols "${_mpu_wrappers_asm_source}")
-list(APPEND _mpu_asm_referenced_symbols vSystemCallEnter ulSystemCallExit)
+# The consumer's override of the fast-path hook (portmacrocommon.h) is reached the same way, from the
+# unprivileged branch of MPU_xTaskGetCurrentTaskHandle().
+list(APPEND _mpu_asm_referenced_symbols vSystemCallEnter ulSystemCallExit xApplicationUnprivilegedGetCurrentTaskHandle)
 list(REMOVE_DUPLICATES _mpu_asm_referenced_symbols)
 list(TRANSFORM _mpu_asm_referenced_symbols PREPEND "-Wl,-u,")
 target_link_options(FreeRTOS-Kernel INTERFACE ${_mpu_asm_referenced_symbols})

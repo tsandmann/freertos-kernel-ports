@@ -363,7 +363,6 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "    mrs r4, control                              \n" /* r4 = CONTROL. */
             "    stmia r1!, {r2-r4, lr}                       \n" /* Store original PSP (after hardware has saved context), PSPLIM, CONTROL and LR. */
             "    str r1, [r0]                                 \n" /* Save the location from where the context should be restored as the first member of TCB. */
-            "    mov r4, r0                                   \n" /* r4 = outgoing TCB, callee-saved across vTaskSwitchContext(); r4-r11 are saved already. */
             "                                                 \n"
             " select_next_task:                               \n"
             "    mov r0, %0                                   \n" /* r0 = configMAX_SYSCALL_INTERRUPT_PRIORITY */
@@ -390,21 +389,31 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
                 "    ldr r0, [r2, r1, LSL #2]                     \n" /* r0 = pxCurrentTCBs[ get_core_num() ]. */
             #endif /* configNUMBER_OF_CORES == 1 */
             "                                                 \n"
-            /* Same task in as out -- a yield nobody was waiting for, a time slice with no peer
-             * ready -- and the MPU already holds its regions: they were programmed when it was
-             * switched in on this core, and it cannot have run anywhere else since, because its
-             * context was saved by this very exception. The context is still restored below; only
-             * the reprogramming is skipped.
+            /* The MPU of this core already holds the incoming task's regions when the generation it
+             * was last programmed with is the task's current one (xMPU_SETTINGS::ulRegionGeneration):
+             * the same task coming back -- a yield nobody was waiting for, a time slice with no peer
+             * ready -- with regions nobody changed in between. The context is still restored below;
+             * only the reprogramming is skipped, and with it the read-only RAM hook, whose RAM
+             * still describes this task.
              *
-             * Two things change the regions of a running task without a switch, and both stay
-             * correct. vTaskAllocateMPURegions() on the calling task rewrites its TCB copy, which
-             * takes effect at its next switch-in rather than at its next yield. A fault handler that
-             * flips a region's permissions in the hardware is undone by the next *reprogramming*: the
-             * region may therefore stay flipped across a yield-to-self, which such a handler has to
-             * tolerate anyway, since an interrupt returning to the same task does not reprogram
-             * either. */
-            "    cmp r0, r4                                   \n" /* Incoming TCB == outgoing TCB? */
+             * A generation rather than the outgoing TCB: vTaskAllocateMPURegions() gives a task's new
+             * regions a new generation, so they take effect at its very next pass through here,
+             * a yield to itself included; and a TCB address that comes back for a new task comes with
+             * a new generation too. A fault handler that flips a region's permissions in the hardware
+             * is undone by the next reprogramming only: the region may stay flipped across a
+             * yield-to-self, which such a handler has to tolerate anyway, since an interrupt returning
+             * to the same task does not reprogram either. */
+            "    ldr r2, [r0, #%c2]                           \n" /* r2 = incoming task's region generation. */
+            #if ( configNUMBER_OF_CORES == 1 )
+                "    ldr r3, =ulPortProgrammedRegionGeneration    \n" /* r3 = &ulPortProgrammedRegionGeneration[ 0 ]. */
+            #else /* configNUMBER_OF_CORES == 1 */
+                "    ldr r3, [r3]                                 \n" /* r3 = ulPortProgrammedRegionGeneration (third local word). */
+                "    add r3, r3, r1, lsl #2                       \n" /* r3 = &ulPortProgrammedRegionGeneration[ core ]. */
+            #endif /* configNUMBER_OF_CORES == 1 */
+            "    ldr r1, [r3]                                 \n" /* r1 = generation this core's MPU holds. */
+            "    cmp r1, r2                                   \n"
             "    beq restore_context                          \n" /* Then the MPU is already programmed for it. */
+            "    str r2, [r3]                                 \n" /* Programmed below, so recorded here; only this core writes its entry. */
             "                                                 \n"
             "    dmb                                          \n" /* Complete outstanding transfers before disabling MPU. */
             "    ldr r1, =0xe000ed94                          \n" /* r1 = 0xe000ed94 [Location of MPU_CTRL]. */
@@ -515,8 +524,9 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
                 "ulAsmLocalsMpuPendSV:                            \n"
                 "    .word %c1                                    \n" /* SIO (CPUID is at offset 0). */
                 "    .word pxCurrentTCBs                          \n"
+                "    .word ulPortProgrammedRegionGeneration       \n"
             #endif /* configNUMBER_OF_CORES != 1 */
-            ::"i" ( configMAX_SYSCALL_INTERRUPT_PRIORITY ), "i" ( portSIO_BASE )
+            ::"i" ( configMAX_SYSCALL_INTERRUPT_PRIORITY ), "i" ( portSIO_BASE ), "i" ( portMPU_SETTINGS_REGION_GENERATION_OFFSET )
         );
     }
 
@@ -632,9 +642,11 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "blt syscall_enter              \n"
             "cmp r2, %1                     \n"
             "beq syscall_exit               \n"
+            "mov r1, lr                     \n" /* RP2350 fork: EXC_RETURN as the second argument. */
             "b vPortSVCHandler_C            \n"
             "                               \n"
             "syscall_enter:                 \n"
+            "    mov r3, r1                 \n" /* RP2350 fork: the PC the number was read through. */
             "    mov r1, lr                 \n"
             "    b vSystemCallEnter         \n"
             "                               \n"
@@ -648,7 +660,7 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
              * system call window right above the kernel's own numbers reaches 
              * vSystemCallEnter() too. See portmacrocommon.h. */
             : "i" ( portLAST_APP_SYSTEM_CALL + 1 ), "i" ( portSVC_SYSTEM_CALL_EXIT )
-            : "r0", "r1", "r2", "memory"
+            : "r0", "r1", "r2", "r3", "memory"
         );
     }
 
@@ -664,8 +676,9 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "   ite eq                                          \n"
             "   mrseq r0, msp                                   \n"
             "   mrsne r0, psp                                   \n"
-            "   ldr r1, =vPortSVCHandler_C                      \n"
-            "   bx r1                                           \n"
+            "   ldr r2, =vPortSVCHandler_C                      \n"
+            "   mov r1, lr                                      \n" /* RP2350 fork: EXC_RETURN as the second argument. */
+            "   bx r2                                           \n"
             "   .ltorg                                          \n" /* make sure the pool is placed here, so ldr doesn't generate a too long jump */
         );
     }

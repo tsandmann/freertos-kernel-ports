@@ -314,6 +314,33 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     burst from RNR = 4. Both paths call `vApplicationUnprivilegedReadOnlyRamHook()` with the MPU off,
     after the bursts and before the enable -- the only moment that RAM is writable. 
     Independent of the other steps except for the restore-path shape of step 10.
+19. **System call boundary, handles and the restore fast path** — MPU variant only.
+    - *Refused SVCs fault.* A refused SVC does not return behind its `svc`.
+    - *System call entry and exit.*
+    - *Restore fast path.* `xMPU_SETTINGS::ulRegionGeneration` comes from one counter in
+      `vPortStoreTaskMPUSettings()`, and a restore path programs the MPU only when it differs from
+      `ulPortProgrammedRegionGeneration[core]`.
+    - *Region checks.* `vPortStoreTaskMPUSettings()` encodes into a local array, panics on settings
+      outside region 2, a region over region 2 or a configurable region over the stack region, and
+      stores a later change under `vTaskSuspendAll()`. `prvSetupMPU()` panics if
+      `ACCESSCTRL.GPIO_NSMASK0/1` is not 0.
+    - *Inline BASEPRI.* `portmacro.h` inlines the BASEPRI mask in every unit that defines
+      `MPU_WRAPPERS_INCLUDED_FROM_API_FILE`. `prvTaskExitError()` calls `ulSetInterruptMask()` by name.
+    - *Small items.* The strict `xPortIsAuthorizedToAccessBuffer()` is `noinline`, and the access control
+      list is exactly `ceil(pool / 32)` words.
+    - *`mpu_wrappers_v2_smp.c`.*
+      - Renames upstream's writable `uxSystemCallImplementations` out of the way and defines a const
+        copy.
+      - Replaces `MPU_xTaskGetCurrentTaskHandleImpl()`, `MPU_xTaskGetIdleTaskHandleImpl()` and
+        `MPU_uxTaskGetSystemStateImpl()`, and `MPU_xTimerCreate[Static]()`, whose callback finds its index through
+        `usPortTimerIndexHash[]`.
+      - Registers kernel tasks under one suspension.
+    - *Fast-path hook.* `mpu_wrappers_v2_asm.c`'s unprivileged `MPU_xTaskGetCurrentTaskHandle()`
+      branches to the weak `xApplicationUnprivilegedGetCurrentTaskHandle()`, whose default is
+      `MPU_xTaskGetCurrentTaskHandleSystemCall()`; `xPortGetCurrentTaskExternalHandle()` is the cache
+      read for a consumer override.
+
+    Depends on steps 10, 11 and 18.
 
 Fork tags are `<kernel version>_<fork revision>`: a rebase onto a newer upstream bumps the suffix, a
 kernel-pin move changes the prefix and restarts the suffix.

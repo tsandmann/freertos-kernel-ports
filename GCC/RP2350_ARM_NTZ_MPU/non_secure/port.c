@@ -44,6 +44,9 @@
 #include "rp2040_config.h"
 #include "hardware/clocks.h"
 #include "hardware/exception.h"
+#if ( configENABLE_MPU == 1 )
+    #include "hardware/structs/accessctrl.h"
+#endif
 
 /* MPU includes. */
 #include "mpu_wrappers.h"
@@ -68,6 +71,15 @@
 #endif /* LIB_PICO_MULTICORE */
 
 #undef MPU_WRAPPERS_INCLUDED_FROM_API_FILE
+
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+    /* RP2350 fork: the application system call window lies between the kernel's numbers and the
+     * port's own, which start at portSVC_ALLOCATE_SECURE_CONTEXT. One number more and the
+     * application's last call would be dispatched as a port SVC instead (portmacrocommon.h). */
+    #if ( ( NUM_SYSTEM_CALLS + portNUM_APP_SYSTEM_CALLS ) > portSVC_ALLOCATE_SECURE_CONTEXT )
+        #error NUM_SYSTEM_CALLS + portNUM_APP_SYSTEM_CALLS exceeds the SVC window below portSVC_ALLOCATE_SECURE_CONTEXT.
+    #endif
+#endif
 
 /**
  * The FreeRTOS Cortex M33 port can be configured to run on the Secure Side only
@@ -156,6 +168,7 @@ typedef void ( * portISR_t )( void );
  */
 #define portPSR_STACK_PADDING_MASK              ( 1UL << 9UL )
 #define portEXC_RETURN_STACK_FRAME_TYPE_MASK    ( 1UL << 4UL )
+#define portEXC_RETURN_PROCESS_STACK_MASK       ( 1UL << 2UL ) /* RP2350 fork: the frame is on PSP, i.e. thread mode on the process stack. */
 /*-----------------------------------------------------------*/
 
 /**
@@ -545,8 +558,11 @@ void SysTick_Handler( void ) PRIVILEGED_FUNCTION;
 
 /**
  * @brief C part of SVC handler.
+ *
+ * RP2350 fork: @p ulLR is the EXC_RETURN the SVC was taken with.
  */
-portDONT_DISCARD void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) PRIVILEGED_FUNCTION;
+portDONT_DISCARD void vPortSVCHandler_C( uint32_t * pulCallerStackAddress,
+                                         uint32_t ulLR ) PRIVILEGED_FUNCTION;
 
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
 
@@ -557,10 +573,13 @@ portDONT_DISCARD void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) PRIV
  * @param pulTaskStack The current SP when the SVC was raised.
  * @param ulLR The value of Link Register (EXC_RETURN) in the SVC handler.
  * @param ucSystemCallNumber The system call number of the system call.
+ * @param ulSystemCallLocation RP2350 fork: the stacked PC the assembly SVC handler read the number
+ * through, so the location checked here is the one the number came from.
  */
     void vSystemCallEnter( uint32_t * pulTaskStack,
                            uint32_t ulLR,
-                           uint8_t ucSystemCallNumber ) PRIVILEGED_FUNCTION;
+                           uint8_t ucSystemCallNumber,
+                           uint32_t ulSystemCallLocation ) PRIVILEGED_FUNCTION;
 
 /**
  * @brief Where vSystemCallEnter() sends a task marked for deletion instead of into its next
@@ -965,7 +984,17 @@ static void prvTaskExitError( void )
      * to be triggered if configASSERT() is defined, then stop here so
      * application writers can catch the error. */
     configASSERT( portGET_CRITICAL_NESTING_COUNT( portGET_CORE_ID() ) == ~0UL );
-    portDISABLE_INTERRUPTS();
+
+    #if ( configENABLE_MPU == 1 )
+        /* RP2350 fork: the out-of-line mask, not portDISABLE_INTERRUPTS(), which is inline in this
+         * file (portmacro.h). This function is the one of the port that lies in unprivileged flash --
+         * an unprivileged task returning from its function lands here. Inline, its "msr basepri"
+         * would be ignored and the task would spin below with interrupts enabled; the call into
+         * privileged flash faults instead, and the task's fault is handled like any other. */
+        ( void ) ulSetInterruptMask();
+    #else
+        portDISABLE_INTERRUPTS();
+    #endif
 
     while( ulDummy == 0 )
     {
@@ -1073,7 +1102,17 @@ static void prvTaskExitError( void )
              * bank are Non-secure accesses, and ACCESSCTRL.GPIO_NSMASK0/1 -- which resets to 0,
              * i.e. every GPIO Secure-only -- decides per pin whether they take effect at all.
              *
+             * That second gate is what the region is safe under, so it is checked rather than
+             * assumed, on every core that programs the region: a pin given to the Non-secure side
+             * before this point would be driven by every task through the mirror. Not an assertion
+             * -- configASSERT() is empty in a release build, which is where it matters.
+             *
              * Device memory (attribute 1) and execute never. */
+            if( ( accessctrl_hw->gpio_nsmask[ 0 ] != 0UL ) || ( accessctrl_hw->gpio_nsmask[ 1 ] != 0UL ) )
+            {
+                panic( "MPU: ACCESSCTRL.GPIO_NSMASK not 0, the SIO mirror region would expose GPIOs to every task" );
+            }
+
             portMPU_RNR_REG = portUNPRIVILEGED_SIO_NONSEC_REGION;
             portMPU_RBAR_REG = ( ( ( uint32_t ) SIO_NONSEC_BASE ) & portMPU_RBAR_ADDRESS_MASK ) |
                                ( portMPU_REGION_NON_SHAREABLE ) |
@@ -1248,10 +1287,102 @@ void SysTick_Handler( void ) /* PRIVILEGED_FUNCTION */
         #define portGET_CURRENT_TCB()    ( pxCurrentTCBs[ portGET_CORE_ID() ] )
     #endif /* configNUMBER_OF_CORES == 1 */
 
+/*
+ * @brief The settings of the task running on this core, read straight out of its TCB.
+ *
+ * xMPUSettings is the TCB's second member, behind pxTopOfStack -- the layout every restore path in
+ * portasm.c relies on when it reads MAIR0 at TCB + 4. xTaskGetMPUSettings() would cost a call and,
+ * on SMP, a critical section to resolve "the calling task", once per system call entry and once per
+ * exit. For handler mode, or with interrupts masked, where the core number cannot go stale.
+ */
+    #define portGET_CURRENT_MPU_SETTINGS()    ( ( xMPU_SETTINGS * ) ( ( ( uint8_t * ) portGET_CURRENT_TCB() ) + sizeof( StackType_t * ) ) )
+
+/*
+ * @brief The region generation each core's MPU holds (xMPU_SETTINGS::ulRegionGeneration).
+ *
+ * Written by the restore paths only, each for its own core: PendSV_Handler() when it programs the
+ * MPU, vPortSVCHandler_C() before the first task. 0 is never handed out, so the first switch on a
+ * core always programs.
+ */
+    PRIVILEGED_DATA portDONT_DISCARD uint32_t ulPortProgrammedRegionGeneration[ configNUMBER_OF_CORES ] = { 0 };
+
 #endif /* configENABLE_MPU == 1 */
 /*-----------------------------------------------------------*/
 
-void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTION portDONT_DISCARD */
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+/* See portREJECTED_SYSTEM_CALL_UDF in portmacrocommon.h. Naked and in the system call section, so an
+ * unprivileged task returned here executes it; the udf is its first instruction, so the faulting PC
+ * is the stub's own address. */
+    void vPortRejectedSystemCall( void ) __attribute__( ( naked ) ) FREERTOS_SYSTEM_CALL;
+
+    void vPortRejectedSystemCall( void ) /* __attribute__( ( naked ) ) FREERTOS_SYSTEM_CALL */
+    {
+        __asm volatile ( "udf %0 \n" ::"i" ( portREJECTED_SYSTEM_CALL_UDF ) : "memory" );
+    }
+
+/*-----------------------------------------------------------*/
+
+/* Point an SVC's stacked frame at vPortRejectedSystemCall() instead of behind the svc. r0 and r1 carry
+ * the number and the reason into the fault the stub raises. xPSR is plain Thumb state -- a svc may sit
+ * in an IT block, whose state must not reach the stub -- except bit 9, which tells the exception return
+ * how the hardware aligned the frame and must survive. */
+    static void prvPortRejectSystemCall( uint32_t * pulFrame,
+                                         uint32_t ulSystemCallNumber,
+                                         uint32_t ulReason ) PRIVILEGED_FUNCTION;
+
+    static void prvPortRejectSystemCall( uint32_t * pulFrame,
+                                         uint32_t ulSystemCallNumber,
+                                         uint32_t ulReason ) /* PRIVILEGED_FUNCTION */
+    {
+        pulFrame[ 0 ] = ulSystemCallNumber;
+        pulFrame[ 1 ] = ulReason;
+        pulFrame[ portOFFSET_TO_PC ] = ( ( uint32_t ) vPortRejectedSystemCall ) & ~1UL;
+        pulFrame[ portOFFSET_TO_PSR ] = portINITIAL_XPSR | ( pulFrame[ portOFFSET_TO_PSR ] & portPSR_STACK_PADDING_MASK );
+    }
+
+/*-----------------------------------------------------------*/
+
+/* Copy an exception frame of ulWords words (8 or 26) four at a time with ldm/stm, and the rest word by
+ * word. Both pointers are word aligned. */
+    static portFORCE_INLINE void prvPortCopyFrame( uint32_t * pulDestination,
+                                                   const uint32_t * pulSource,
+                                                   uint32_t ulWords )
+    {
+        while( ulWords >= 4UL )
+        {
+            __asm volatile (
+                " ldmia %0!, {r4-r7}  \n"
+                " stmia %1!, {r4-r7}  \n"
+                : "+r" ( pulSource ), "+r" ( pulDestination )
+                :: "r4", "r5", "r6", "r7", "memory"
+                );
+            ulWords -= 4UL;
+        }
+
+        while( ulWords > 0UL )
+        {
+            *pulDestination = *pulSource;
+            pulDestination++;
+            pulSource++;
+            ulWords--;
+        }
+    }
+
+/*-----------------------------------------------------------*/
+
+    struct tskTaskControlBlock * xPortGetCurrentTaskExternalHandle( void ) PRIVILEGED_FUNCTION;
+
+    struct tskTaskControlBlock * xPortGetCurrentTaskExternalHandle( void ) /* PRIVILEGED_FUNCTION */
+    {
+        return ( struct tskTaskControlBlock * ) portGET_CURRENT_MPU_SETTINGS()->ulExternalHandle;
+    }
+
+#endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
+/*-----------------------------------------------------------*/
+
+void vPortSVCHandler_C( uint32_t * pulCallerStackAddress,
+                        uint32_t ulLR ) /* PRIVILEGED_FUNCTION portDONT_DISCARD */
 {
     #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 1 ) )
         #if defined( __ARMCC_VERSION )
@@ -1290,6 +1421,19 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
         #endif /* configENABLE_MPU */
     #endif /* configENABLE_TRUSTZONE */
     uint8_t ucSVCNumber;
+
+    #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+        /* RP2350 fork: the SVC came from an unprivileged thread -- thread mode on the process stack,
+         * CONTROL.nPRIV set. Only such a caller is refused through vPortRejectedSystemCall() here;
+         * privileged code keeps upstream's handling. */
+        uint32_t ulControl;
+        BaseType_t xFromUnprivilegedThread;
+
+        __asm volatile ( "mrs %0, control" : "=r" ( ulControl ) );
+        xFromUnprivilegedThread = ( ( ( ulLR & 0xcUL ) == 0xcUL ) && ( ( ulControl & portCONTROL_PRIVILEGED_MASK ) != 0UL ) ) ? pdTRUE : pdFALSE;
+    #else
+        ( void ) ulLR;
+    #endif
 
     /* Register are stored on the stack in the following order - R0, R1, R2, R3,
      * R12, LR, PC, xPSR. */
@@ -1374,11 +1518,23 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
                 }
                 #endif /* configENABLE_FPU */
 
+                #if ( configENABLE_MPU == 1 )
+                    /* RP2350 fork: vRestoreContextOfFirstTask() programs this core's MPU for the
+                     * first task unconditionally; recorded so that PendSV_Handler() can tell later. */
+                    ulPortProgrammedRegionGeneration[ portGET_CORE_ID() ] = portGET_CURRENT_MPU_SETTINGS()->ulRegionGeneration;
+                #endif
+
                 /* Setup the context of the first task so that the first task starts
                  * executing. */
                 vRestoreContextOfFirstTask();
             #if ( configENABLE_MPU == 1 )
             }
+                #if ( configUSE_MPU_WRAPPERS_V1 == 0 )
+                    else if( xFromUnprivilegedThread != pdFALSE )
+                    {
+                        prvPortRejectSystemCall( pulCallerStackAddress, ucSVCNumber, portSYSTEM_CALL_REJECTED_ORIGIN );
+                    }
+                #endif
             #endif /* configENABLE_MPU */
             break;
 
@@ -1402,6 +1558,17 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
             #endif /* configENABLE_MPU == 1 */
 
         default:
+            #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+                /* RP2350 fork: an unprivileged task can raise any number from its own code. That is
+                 * its fault, not the system's, so it faults like any other of its mistakes instead of
+                 * reaching the hook -- which a consumer typically makes halt the system. */
+                if( xFromUnprivilegedThread != pdFALSE )
+                {
+                    prvPortRejectSystemCall( pulCallerStackAddress, ucSVCNumber, portSYSTEM_CALL_REJECTED_UNKNOWN_NUMBER );
+                    break;
+                }
+            #endif
+
             /* Incorrect SVC call. */
             configASSERT( pdFALSE );
 
@@ -1417,7 +1584,8 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 /* Weak default for the invalid-SVC hook declared in portmacro.h. It does nothing, and configASSERT()
  * is empty under NDEBUG, so without an override a stray SVC returns to its caller unreported -- the
  * override is where a consumer makes it loud. An override need not sit in privileged flash --
- * privileged code may execute the unprivileged text region. */
+ * privileged code may execute the unprivileged text region. Reached for privileged code and handler
+ * mode only: an unprivileged thread's unknown number is refused through vPortRejectedSystemCall(). */
     __attribute__( ( weak ) ) void vApplicationInvalidSVCHook( uint8_t ucSVCNumber,
                                                                uint32_t ulPC ) /* PRIVILEGED_FUNCTION */
     {
@@ -1461,13 +1629,14 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
     void vSystemCallEnter( uint32_t * pulTaskStack,
                            uint32_t ulLR,
-                           uint8_t ucSystemCallNumber ) /* PRIVILEGED_FUNCTION */
+                           uint8_t ucSystemCallNumber,
+                           uint32_t ulSystemCallLocation ) /* PRIVILEGED_FUNCTION */
     {
-        extern UBaseType_t uxSystemCallImplementations[ NUM_SYSTEM_CALLS ];
+        extern const UBaseType_t uxSystemCallImplementations[ NUM_SYSTEM_CALLS ];
         extern const UBaseType_t uxAppSystemCallImplementations[ portNUM_APP_SYSTEM_CALLS ];
         xMPU_SETTINGS * pxMpuSettings;
         uint32_t * pulSystemCallStack;
-        uint32_t ulHardwareSavedExceptionFrameSize, ulSystemCallLocation, i;
+        uint32_t ulHardwareSavedExceptionFrameSize, ulReason;
         UBaseType_t uxSystemCallImplementation;
 
         #if defined( __ARMCC_VERSION )
@@ -1481,8 +1650,17 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
             extern uint32_t __syscalls_flash_end__[];
         #endif /* #if defined( __ARMCC_VERSION ) */
 
-        ulSystemCallLocation = pulTaskStack[ portOFFSET_TO_PC ];
-        pxMpuSettings = xTaskGetMPUSettings( portGET_CURRENT_TCB() );
+        /* RP2350 fork: a system call is a thread on its process stack calling down. An SVC taken from
+         * handler mode, or from a thread on the main stack, is none: there is no task whose system
+         * call stack it could run on -- before the scheduler starts there is not even a current TCB --
+         * so this is checked before anything else is read. */
+        if( ( ulLR & portEXC_RETURN_PROCESS_STACK_MASK ) == 0UL )
+        {
+            prvPortRejectSystemCall( pulTaskStack, ucSystemCallNumber, portSYSTEM_CALL_REJECTED_HANDLER_MODE );
+            return;
+        }
+
+        pxMpuSettings = portGET_CURRENT_MPU_SETTINGS();
 
         /* Pick the table the number belongs to. The assembly SVC handler
          * has already checked that the number is below portLAST_APP_SYSTEM_CALL, so the only
@@ -1512,13 +1690,37 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
          * stack safe. A privileged task has none (portmacrocommon.h), and it also has no way to get
          * here -- every wrapper branches straight to the implementation for a privileged caller. The
          * check is the backstop for the case that is left: a privileged task that raises the SVC by
-         * some route nobody intended. Refusing it is what upstream does for every other malformed
-         * call, and it is infinitely better than writing an exception frame through NULL. */
-        if( ( ulSystemCallLocation >= ( uint32_t ) __syscalls_flash_start__ ) &&
-            ( ulSystemCallLocation <= ( uint32_t ) __syscalls_flash_end__ ) &&
-            ( pxMpuSettings->xSystemCallStackInfo.pulTaskStack == NULL ) &&
-            ( uxSystemCallImplementation != ( UBaseType_t ) 0 ) &&
-            ( pxMpuSettings->xSystemCallStackInfo.pulSystemCallStack != NULL ) )
+         * some route nobody intended.
+         *
+         * A call that fails a check does not return behind its svc but into vPortRejectedSystemCall(),
+         * and faults there (portREJECTED_SYSTEM_CALL_UDF in portmacrocommon.h). */
+        if( ( ulSystemCallLocation < ( uint32_t ) __syscalls_flash_start__ ) ||
+            ( ulSystemCallLocation > ( uint32_t ) __syscalls_flash_end__ ) )
+        {
+            ulReason = portSYSTEM_CALL_REJECTED_ORIGIN;
+        }
+        else if( pxMpuSettings->xSystemCallStackInfo.pulTaskStack != NULL )
+        {
+            ulReason = portSYSTEM_CALL_REJECTED_NESTED;
+        }
+        else if( uxSystemCallImplementation == ( UBaseType_t ) 0 )
+        {
+            ulReason = portSYSTEM_CALL_REJECTED_NO_IMPLEMENTATION;
+        }
+        else if( pxMpuSettings->xSystemCallStackInfo.pulSystemCallStack == NULL )
+        {
+            ulReason = portSYSTEM_CALL_REJECTED_NO_STACK;
+        }
+        else
+        {
+            ulReason = 0UL;
+        }
+
+        if( ulReason != 0UL )
+        {
+            prvPortRejectSystemCall( pulTaskStack, ucSystemCallNumber, ulReason );
+        }
+        else
         {
             pulSystemCallStack = pxMpuSettings->xSystemCallStackInfo.pulSystemCallStack;
 
@@ -1578,17 +1780,18 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
             /* Make space on the system call stack for the stack frame. */
             pulSystemCallStack = pulSystemCallStack - ulHardwareSavedExceptionFrameSize;
 
-            /* Copy the stack frame. */
-            for( i = 0; i < ulHardwareSavedExceptionFrameSize; i++ )
-            {
-                pulSystemCallStack[ i ] = pulTaskStack[ i ];
-            }
+            /* Copy the stack frame.
+             *
+             * RP2350 fork: once, and everything below reads the copy rather than the task's stack -- the
+             * copy lies in privileged memory, the original in memory the task, or a task sharing its
+             * region, may still write while this runs on another core. */
+            prvPortCopyFrame( pulSystemCallStack, pulTaskStack, ulHardwareSavedExceptionFrameSize );
 
             /* Store the value of the Link Register before the SVC was raised.
              * It contains the address of the caller of the System Call entry
              * point (i.e. the caller of the MPU_<API>). We need to restore it
              * when we exit from the system call. */
-            pxMpuSettings->xSystemCallStackInfo.ulLinkRegisterAtSystemCallEntry = pulTaskStack[ portOFFSET_TO_LR ];
+            pxMpuSettings->xSystemCallStackInfo.ulLinkRegisterAtSystemCallEntry = pulSystemCallStack[ portOFFSET_TO_LR ];
             /* Store the value of the PSPLIM register before the SVC was raised.
              * We need to restore it when we exit from the system call. */
             #if ( portUSE_PSPLIM_REGISTER == 1 )
@@ -1642,7 +1845,7 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
             /* Record if the hardware used padding to force the stack pointer
              * to be double word aligned. */
-            if( ( pulTaskStack[ portOFFSET_TO_PSR ] & portPSR_STACK_PADDING_MASK ) == portPSR_STACK_PADDING_MASK )
+            if( ( pulSystemCallStack[ portOFFSET_TO_PSR ] & portPSR_STACK_PADDING_MASK ) == portPSR_STACK_PADDING_MASK )
             {
                 pxMpuSettings->ulTaskFlags |= portSTACK_FRAME_HAS_PADDING_FLAG;
             }
@@ -1653,8 +1856,10 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
             /* We ensure in pxPortInitialiseStack that the system call stack is
              * double word aligned and therefore, there is no need of padding.
-             * Clear the bit[9] of stacked xPSR. */
-            pulSystemCallStack[ portOFFSET_TO_PSR ] &= ( ~portPSR_STACK_PADDING_MASK );
+             *
+             * RP2350 fork: the implementation starts in plain Thumb state, not with the caller's flags,
+             * IT state or exception number -- bit 9 clear, since the system call stack needs no padding. */
+            pulSystemCallStack[ portOFFSET_TO_PSR ] = portINITIAL_XPSR;
 
             /* Raise the privilege for the duration of the system call. */
             __asm volatile (
@@ -1705,7 +1910,7 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
     {
         xMPU_SETTINGS * pxMpuSettings;
         uint32_t * pulTaskStack;
-        uint32_t ulHardwareSavedExceptionFrameSize, ulSystemCallLocation, i;
+        uint32_t ulHardwareSavedExceptionFrameSize, ulSystemCallLocation;
 
         #if defined( __ARMCC_VERSION )
             /* Declaration when these variable are defined in code instead of being
@@ -1719,7 +1924,15 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
         #endif /* #if defined( __ARMCC_VERSION ) */
 
         ulSystemCallLocation = pulSystemCallStack[ portOFFSET_TO_PC ];
-        pxMpuSettings = xTaskGetMPUSettings( portGET_CURRENT_TCB() );
+
+        /* RP2350 fork: as in vSystemCallEnter(), a frame on the main stack belongs to no task. */
+        if( ( ulLR & portEXC_RETURN_PROCESS_STACK_MASK ) == 0UL )
+        {
+            prvPortRejectSystemCall( pulSystemCallStack, portSVC_SYSTEM_CALL_EXIT, portSYSTEM_CALL_REJECTED_HANDLER_MODE );
+            return ulLR;
+        }
+
+        pxMpuSettings = portGET_CURRENT_MPU_SETTINGS();
 
         /* Checks:
          * 1. SVC is raised from the privileged code (i.e. application is not
@@ -1729,10 +1942,19 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
          *    this means that we previously entered a system call and the
          *    application is not attempting to exit without entering a system
          *    call.
-         */
-        if( ( ulSystemCallLocation >= ( uint32_t ) __privileged_functions_start__ ) &&
-            ( ulSystemCallLocation <= ( uint32_t ) __privileged_functions_end__ ) &&
-            ( pxMpuSettings->xSystemCallStackInfo.pulTaskStack != NULL ) )
+         *
+         * RP2350 fork: either failure is refused through vPortRejectedSystemCall(), see
+         * vSystemCallEnter(). */
+        if( ( ulSystemCallLocation < ( uint32_t ) __privileged_functions_start__ ) ||
+            ( ulSystemCallLocation > ( uint32_t ) __privileged_functions_end__ ) )
+        {
+            prvPortRejectSystemCall( pulSystemCallStack, portSVC_SYSTEM_CALL_EXIT, portSYSTEM_CALL_REJECTED_ORIGIN );
+        }
+        else if( pxMpuSettings->xSystemCallStackInfo.pulTaskStack == NULL )
+        {
+            prvPortRejectSystemCall( pulSystemCallStack, portSVC_SYSTEM_CALL_EXIT, portSYSTEM_CALL_REJECTED_NOT_IN_SYSTEM_CALL );
+        }
+        else
         {
             /* RP2350 fork: a task a deleter has asked for does not go back to its caller. The frame
              * the exit SVC stacked on the system call stack is pointed at prvPortParkTaskForDelete()
@@ -1806,10 +2028,7 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
             pulTaskStack = pulTaskStack - ulHardwareSavedExceptionFrameSize;
 
             /* Copy the stack frame. */
-            for( i = 0; i < ulHardwareSavedExceptionFrameSize; i++ )
-            {
-                pulTaskStack[ i ] = pulSystemCallStack[ i ];
-            }
+            prvPortCopyFrame( pulTaskStack, pulSystemCallStack, ulHardwareSavedExceptionFrameSize );
 
             /* Use the pulTaskStack in thread mode. */
             __asm volatile ( "msr psp, %0" : : "r" ( pulTaskStack ) );
@@ -2635,6 +2854,10 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
  * this port sees -- wrapping would take seven weeks of continuous task creation. */
     PRIVILEGED_DATA static uint32_t ulNextTaskSerial = 0;
 
+/* The source of xMPU_SETTINGS::ulRegionGeneration. Starts above 0, which no core's MPU is recorded as
+ * holding, and only counts up -- the same argument as for the serial above. */
+    PRIVILEGED_DATA static uint32_t ulNextRegionGeneration = 0;
+
     #if ( ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) )
 
 /* Head of the list of every task's settings, see xMPU_SETTINGS::pxNextTaskSettings. Changed and
@@ -2651,6 +2874,10 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
         uint32_t ulRegionStartAddress, ulRegionEndAddress, ulRegionNumber;
         int32_t lIndex = 0;
 
+        /* RP2350 fork: the regions are encoded here first, checked, and only then stored -- see the
+         * end of the function. */
+        MPURegionSettings_t xNewRegions[ portTOTAL_NUM_REGIONS ];
+
         #if defined( __ARMCC_VERSION )
 
             /* Declaration when these variable are defined in code instead of being
@@ -2662,6 +2889,12 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
             extern uint32_t __privileged_sram_start__[];
             extern uint32_t __privileged_sram_end__[];
         #endif /* defined( __ARMCC_VERSION ) */
+
+        /* RP2350 fork: the creation call encodes the stack region below; any later call keeps it. */
+        if( uxStackDepth == 0 )
+        {
+            xNewRegions[ 0 ] = xMPUSettings->xRegionsSettings[ 0 ];
+        }
 
         /* Setup MAIR0. */
         xMPUSettings->ulMAIR0 = ( ( portMPU_NORMAL_MEMORY_BUFFERABLE_CACHEABLE << portMPU_MAIR_ATTR0_POS ) & portMPU_MAIR_ATTR0_MASK );
@@ -2737,8 +2970,8 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                   ( ulRegionEndAddress <= ( uint32_t ) __privileged_sram_end__ ) ) ||
                 ( prvStackIsCoveredByTaskRegion( xRegions, ulRegionStartAddress, ulRegionEndAddress ) != pdFALSE ) )
             {
-                xMPUSettings->xRegionsSettings[ 0 ].ulRBAR = 0;
-                xMPUSettings->xRegionsSettings[ 0 ].ulRLAR = 0;
+                xNewRegions[ 0 ].ulRBAR = 0;
+                xNewRegions[ 0 ].ulRLAR = 0;
             }
             else
             {
@@ -2746,12 +2979,12 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                 ulRegionStartAddress &= portMPU_RBAR_ADDRESS_MASK;
                 ulRegionEndAddress &= portMPU_RLAR_ADDRESS_MASK;
 
-                xMPUSettings->xRegionsSettings[ 0 ].ulRBAR = ( ulRegionStartAddress ) |
+                xNewRegions[ 0 ].ulRBAR = ( ulRegionStartAddress ) |
                                                              ( portMPU_REGION_NON_SHAREABLE ) |
                                                              ( portMPU_REGION_READ_WRITE ) |
                                                              ( portMPU_REGION_EXECUTE_NEVER );
 
-                xMPUSettings->xRegionsSettings[ 0 ].ulRLAR = ( ulRegionEndAddress ) |
+                xNewRegions[ 0 ].ulRLAR = ( ulRegionEndAddress ) |
                                                              ( portMPU_RLAR_ATTR_INDEX0 ) |
                                                              ( portMPU_RLAR_REGION_ENABLE );
             }
@@ -2773,27 +3006,27 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                 ulRegionEndAddress &= portMPU_RLAR_ADDRESS_MASK;
 
                 /* Start address. */
-                xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRBAR = ( ulRegionStartAddress ) |
+                xNewRegions[ ulRegionNumber ].ulRBAR = ( ulRegionStartAddress ) |
                                                                           ( portMPU_REGION_NON_SHAREABLE );
 
                 /* RO/RW. */
                 if( ( xRegions[ lIndex ].ulParameters & tskMPU_REGION_READ_ONLY ) != 0 )
                 {
-                    xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRBAR |= ( portMPU_REGION_READ_ONLY );
+                    xNewRegions[ ulRegionNumber ].ulRBAR |= ( portMPU_REGION_READ_ONLY );
                 }
                 else
                 {
-                    xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRBAR |= ( portMPU_REGION_READ_WRITE );
+                    xNewRegions[ ulRegionNumber ].ulRBAR |= ( portMPU_REGION_READ_WRITE );
                 }
 
                 /* XN. */
                 if( ( xRegions[ lIndex ].ulParameters & tskMPU_REGION_EXECUTE_NEVER ) != 0 )
                 {
-                    xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRBAR |= ( portMPU_REGION_EXECUTE_NEVER );
+                    xNewRegions[ ulRegionNumber ].ulRBAR |= ( portMPU_REGION_EXECUTE_NEVER );
                 }
 
                 /* End Address. */
-                xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRLAR = ( ulRegionEndAddress ) |
+                xNewRegions[ ulRegionNumber ].ulRLAR = ( ulRegionEndAddress ) |
                                                                           ( portMPU_RLAR_REGION_ENABLE );
 
                 /* PXN. */
@@ -2801,7 +3034,7 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                 {
                     if( ( xRegions[ lIndex ].ulParameters & tskMPU_REGION_PRIVILEGED_EXECUTE_NEVER ) != 0 )
                     {
-                        xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRLAR |= ( portMPU_RLAR_PRIVILEGED_EXECUTE_NEVER );
+                        xNewRegions[ ulRegionNumber ].ulRLAR |= ( portMPU_RLAR_PRIVILEGED_EXECUTE_NEVER );
                     }
                 }
                 #endif /* portARMV8M_MINOR_VERSION >= 1 */
@@ -2810,22 +3043,95 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                 if( ( xRegions[ lIndex ].ulParameters & tskMPU_REGION_DEVICE_MEMORY ) != 0 )
                 {
                     /* Attr1 in MAIR0 is configured as device memory. */
-                    xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRLAR |= portMPU_RLAR_ATTR_INDEX1;
+                    xNewRegions[ ulRegionNumber ].ulRLAR |= portMPU_RLAR_ATTR_INDEX1;
                 }
                 else
                 {
                     /* Attr0 in MAIR0 is configured as normal memory. */
-                    xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRLAR |= portMPU_RLAR_ATTR_INDEX0;
+                    xNewRegions[ ulRegionNumber ].ulRLAR |= portMPU_RLAR_ATTR_INDEX0;
                 }
             }
             else
             {
                 /* Invalidate the region. */
-                xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRBAR = 0UL;
-                xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRLAR = 0UL;
+                xNewRegions[ ulRegionNumber ].ulRBAR = 0UL;
+                xNewRegions[ ulRegionNumber ].ulRLAR = 0UL;
             }
 
             lIndex++;
+        }
+
+        /* RP2350 fork: three properties the isolation rests on, checked on every store and not as an
+         * assertion -- configASSERT() is empty in a release build. Each violation is a programming
+         * error of privileged code: a creation on an unprivileged task's behalf validates its regions
+         * before it gets here.
+         *
+         * 1. The settings lie in the privileged RAM region. They hold the regions, the privilege flag
+         *    and the lineage; anywhere else an unprivileged task may be able to write them.
+         * 2. No region of the task overlaps the privileged RAM region. An ARMv8-M MPU faults every
+         *    access to an address two enabled regions cover, privileged ones included, so while the
+         *    task ran, the kernel's own data would fault.
+         * 3. The stack region overlaps none of the task's configurable regions, for the same reason:
+         *    the first push of the task would fault. A creation leaves the stack region out where a
+         *    region covers the stack (prvStackIsCoveredByTaskRegion()); a later
+         *    vTaskAllocateMPURegions() keeps the stack region it has, and must not add one over it. */
+        {
+            const uint32_t ulPrivilegedStart = ( uint32_t ) __privileged_sram_start__;
+            const uint32_t ulPrivilegedEnd = ( uint32_t ) __privileged_sram_end__;
+            uint32_t ulFirst, ulLast;
+
+            if( ( ( uint32_t ) xMPUSettings < ulPrivilegedStart ) ||
+                ( ( ( uint32_t ) xMPUSettings + sizeof( xMPU_SETTINGS ) - 1UL ) > ulPrivilegedEnd ) )
+            {
+                panic( "MPU: task settings outside the privileged RAM region" );
+            }
+
+            for( ulRegionNumber = 0; ulRegionNumber < portTOTAL_NUM_REGIONS; ulRegionNumber++ )
+            {
+                if( ( xNewRegions[ ulRegionNumber ].ulRLAR & portMPU_RLAR_REGION_ENABLE ) == 0UL )
+                {
+                    continue;
+                }
+
+                ulFirst = portEXTRACT_FIRST_ADDRESS_FROM_RBAR( xNewRegions[ ulRegionNumber ].ulRBAR );
+                ulLast = portEXTRACT_LAST_ADDRESS_FROM_RLAR( xNewRegions[ ulRegionNumber ].ulRLAR );
+
+                if( ( ulFirst <= ulPrivilegedEnd ) && ( ulLast >= ulPrivilegedStart ) )
+                {
+                    panic( "MPU: task region overlaps the privileged RAM region" );
+                }
+
+                if( ( ulRegionNumber > 0UL ) &&
+                    ( ( xNewRegions[ 0 ].ulRLAR & portMPU_RLAR_REGION_ENABLE ) != 0UL ) &&
+                    ( ulFirst <= portEXTRACT_LAST_ADDRESS_FROM_RLAR( xNewRegions[ 0 ].ulRLAR ) ) &&
+                    ( ulLast >= portEXTRACT_FIRST_ADDRESS_FROM_RBAR( xNewRegions[ 0 ].ulRBAR ) ) )
+                {
+                    panic( "MPU: task region overlaps the task's stack region" );
+                }
+            }
+        }
+
+        /* RP2350 fork: store, then give the encoding a new generation, which is what makes a restore
+         * path program it (xMPU_SETTINGS::ulRegionGeneration). In the creation call the task is on no
+         * list yet and nothing reads the settings. A later call changes a task that may be switched in
+         * on either core meanwhile, and a restore path reading the pairs halfway through the copy would
+         * program a mixture of the old regions and the new. With the scheduler suspended no core
+         * switches tasks; a restore path that returns to a task running anyway programs the pairs only
+         * once the generation has changed, and the barrier orders the pairs before it. */
+        if( uxStackDepth > 0 )
+        {
+            ( void ) memcpy( xMPUSettings->xRegionsSettings, xNewRegions, sizeof( xNewRegions ) );
+            xMPUSettings->ulRegionGeneration = __atomic_add_fetch( &ulNextRegionGeneration, 1UL, __ATOMIC_RELAXED );
+        }
+        else
+        {
+            vTaskSuspendAll();
+            {
+                ( void ) memcpy( xMPUSettings->xRegionsSettings, xNewRegions, sizeof( xNewRegions ) );
+                __asm volatile ( "dmb" ::: "memory" );
+                xMPUSettings->ulRegionGeneration = __atomic_add_fetch( &ulNextRegionGeneration, 1UL, __ATOMIC_RELAXED );
+            }
+            ( void ) xTaskResumeAll();
         }
     }
 /*-----------------------------------------------------------*/
@@ -2906,7 +3212,14 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
 /* A buffer of length 0 is refused for an unprivileged task: ulBufferLength - 1 wraps to
  * 0xFFFFFFFF, so the overflow test fails for any address above 0, and at address 0 nothing spans
  * the resulting range. Upstream behaviour, kept. A caller that allows an empty transfer skips the
- * check for it rather than asking about zero bytes. */
+ * check for it rather than asking about zero bytes.
+ *
+ * RP2350 fork: noinline, so that xPortIsAuthorizedToAccessBufferFromWrapper() below calls this one
+ * copy instead of carrying a second one of its own. */
+    BaseType_t xPortIsAuthorizedToAccessBuffer( const void * pvBuffer,
+                                                uint32_t ulBufferLength,
+                                                uint32_t ulAccessRequested ) __attribute__( ( noinline ) ) PRIVILEGED_FUNCTION;
+
     BaseType_t xPortIsAuthorizedToAccessBuffer( const void * pvBuffer,
                                                 uint32_t ulBufferLength,
                                                 uint32_t ulAccessRequested ) /* PRIVILEGED_FUNCTION */
