@@ -252,8 +252,9 @@ Some additional `config` options are defined [here](include/rp2040_config.h) whi
   stale-by-one-period command is taken for one that expired while queued, and the callback runs
   immediately instead of after the period. This port drops the brief unmask upstream has after the
   `wfi` for exactly that reason
-- The `pico_sync` interop parks waiting tasks on a direct task notification, using one wait
-  list per spin lock. The index is `configPICO_SYNC_NOTIFY_INDEX` (see
+- The `pico_sync` interop parks waiting tasks on a direct task notification, using
+  `configPICO_SYNC_WAIT_LISTS_PER_LOCK` wait lists per spin lock (default 4), one of which a
+  hash of the primitive's address selects. The index is `configPICO_SYNC_NOTIFY_INDEX` (see
   [include/rp2040_config.h](include/rp2040_config.h)); it defaults to the last entry of the
   notification array and must not be used for anything else on a task that can block in an
   SDK synchronisation primitive — which in practice means any task, as `malloc` and stdio

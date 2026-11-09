@@ -415,19 +415,15 @@ typedef void ( * portISR_t )( void );
     #include "pico/lock_core.h"
 
 /**
- * @brief One wait list per SDK spin lock, plus a direct task notification per waiter.
+ * @brief Wait lists for the SDK's pico_sync primitives, plus a direct task notification per waiter.
  *
- * Replaces the single event group this port used to park waiters on. The event group multiplexed
- * every spin lock onto at most 24 bits, and the bit is shared state: between a waiter's
- * spin_unlock() and its xEventGroupWaitBits() another waiter could consume the bit, dropping this
- * waiter's notification for good. No arrangement of that shared bit can close the window, because a
- * task cannot enqueue itself on the event group while still holding the spin lock under which it
- * checked the caller's state.
- *
- * A task notification is per-task state with a counter, so the window disappears: the waiter links
- * itself into the list *under the very spin lock the caller used to test its condition* (a pointer
- * store, no blocking), releases the lock, and only then waits. A notify that lands in between has
- * already incremented the task's notification value, so the wait returns immediately.
+ * A waiter links itself into a list *under the very spin lock the caller used to test its
+ * condition* (a pointer store, no blocking), releases the lock, and only then waits. A task
+ * notification is per-task state with a counter, so a notify that lands in between has already
+ * incremented the task's notification value and the wait returns immediately. A wake-up bit shared
+ * between waiters (an event group) cannot give that guarantee: a task cannot enqueue itself on it
+ * while still holding the spin lock, and in the window between the two another waiter can consume
+ * the bit and drop this waiter's notification for good.
  *
  * Node lifetime: the node lives on the blocking task's stack -- for a task inside an application system call, its
  * system call stack. A notifier copies the task handles out of the list
@@ -437,28 +433,35 @@ typedef void ( * portISR_t )( void );
  * portCLEAN_UP_TCB() runs before the kernel frees the stack and the port the system call stack. A handle copied out before that unlink is still on its way to
  * the TCB, so the cleanup also waits until no notify is in flight (ulPortSyncNotifiesInFlight[]).
  *
- * One list per spin lock is *not* one list per primitive. sem_init()/mutex_init()/queue_init() draw
- * their lock from next_striped_spin_lock_num(), which hands out PICO_SPINLOCK_ID_STRIPED_FIRST..LAST
- * — eight locks — round-robin across the whole firmware, so unrelated primitives routinely share one
- * and which ones do is decided by construction order. The list must stay keyed on the lock, because
- * the lock is what makes access to it atomic; but waking every task on it would wake tasks blocked on
- * an entirely different primitive. Each of those re-checks its own condition, fails, and sleeps
- * again — and since the SDK's acquire paths are do/while loops, that costs a full extra block/wake
- * round each, charged to the notifier's core.
+ * A spin lock is *not* a primitive. sem_init()/mutex_init()/queue_init() draw their lock from
+ * next_striped_spin_lock_num(), which hands out PICO_SPINLOCK_ID_STRIPED_FIRST..LAST — eight locks —
+ * round-robin across the whole firmware, so unrelated primitives routinely share one and which ones
+ * do is decided by construction order. Every list belongs to exactly one spin lock, because the lock
+ * is what makes access to it atomic. Within a lock, configPICO_SYNC_WAIT_LISTS_PER_LOCK lists split
+ * the waiters by a hash of the primitive's lock_core address (prvPortSyncListIndex()), and a notify
+ * walks only the list its primitive hashes to. The SDK calls the notify with the spin lock taken by
+ * spin_lock_blocking(), i.e. with interrupts disabled, so the walk is interrupt latency: it grows
+ * with the waiters on primitives that share both the lock and the hash, not with every waiter on the
+ * stripe.
  *
- * Hence pxLockCore: waiters record the primitive they are actually waiting on, and prvPortSyncNotify()
- * skips the ones that do not match. Safe because every SDK primitive pairs its wait and its notify on
- * the same lock_core object (&sem->core, &mtx->core, &q->core, &sleep_notifier) — filtering is
- * stricter than the SDK's own default (a global __sev()), never looser.
+ * A list still holds foreign waiters where two primitives collide, and waking them would wake tasks
+ * blocked on an entirely different primitive. Each of those re-checks its own condition, fails, and
+ * sleeps again — and since the SDK's acquire paths are do/while loops, that costs a full extra
+ * block/wake round each, charged to the notifier's core. Hence pxLockCore: waiters record the
+ * primitive they are actually waiting on, and prvPortSyncNotify() skips the ones that do not match.
+ * Safe because every SDK primitive pairs its wait and its notify on the same lock_core object
+ * (&sem->core, &mtx->core, &q->core, &sleep_notifier) — filtering is stricter than the SDK's own
+ * default (a global __sev()), never looser.
  */
     typedef struct PortSyncWaiter
     {
         struct PortSyncWaiter * pxNext;
         TaskHandle_t xTask;
-        const struct lock_core * pxLockCore; /* the primitive waited on; see the note on striping below */
+        const struct lock_core * pxLockCore; /* the primitive waited on; see the note on striping above */
     } PortSyncWaiter_t;
 
-    static PortSyncWaiter_t * pxPortSyncWaitLists[ NUM_SPIN_LOCKS ];
+/* configPICO_SYNC_WAIT_LISTS_PER_LOCK consecutive lists per spin lock, lock 0 first. */
+    static PortSyncWaiter_t * pxPortSyncWaitLists[ NUM_SPIN_LOCKS * configPICO_SYNC_WAIT_LISTS_PER_LOCK ];
 
 /* Notify passes in flight per lock: raised under the lock before a pass takes the first node off the
  * list, dropped once the pass has delivered its handles with the lock released. vPortSyncCleanUpTask()
@@ -690,6 +693,10 @@ void vPortSetupTimerInterrupt( void ) __attribute__( ( weak ) );
 PRIVILEGED_DATA static volatile uint32_t ulCriticalNesting = 0xaaaaaaaaUL;
 #else /* #if ( configNUMBER_OF_CORES == 1 ) */
 PRIVILEGED_DATA volatile uint32_t ulCriticalNestings[ configNUMBER_OF_CORES ] = { 0 };
+
+/* The owner and recursion record behind vPortRecursiveLock() (portmacro.h), one per image. */
+PRIVILEGED_DATA volatile uint8_t ucOwnedByCore[ portMAX_CORE_COUNT ][ portRTOS_SPINLOCK_COUNT ];
+PRIVILEGED_DATA volatile uint8_t ucRecursionCountByLock[ portRTOS_SPINLOCK_COUNT ];
 
 #endif /* #if ( configNUMBER_OF_CORES == 1 ) */
 #if ( configUSE_TICKLESS_IDLE == 1 )
@@ -945,9 +952,8 @@ __attribute__( ( weak ) ) void vPortSetupTimerInterrupt( void ) /* PRIVILEGED_FU
         /* Derive the tickless constants from the live clk_sys rate — the same source the runtime
          * SysTick LOAD below uses. The SysTick runs from the core clock here
          * (portNVIC_SYSTICK_CLK_BIT_CONFIG == portNVIC_SYSTICK_CLK_BIT), so its rate is clk_sys.
-         * The generic ARMv8-M code referenced the compile-time configSYSTICK_CLOCK_HZ /
-         * configCPU_CLOCK_HZ, neither of which this port defines, so configUSE_TICKLESS_IDLE 1
-         * failed to compile at all before this fix. */
+         * This port defines neither of the compile-time configSYSTICK_CLOCK_HZ /
+         * configCPU_CLOCK_HZ that the generic ARMv8-M code computes them from. */
         const uint32_t ulSysTickClockHz = clock_get_hz( clk_sys );
         ulTimerCountsForOneTick = ( ulSysTickClockHz / configTICK_RATE_HZ );
         xMaximumPossibleSuppressedTicks = portMAX_24_BIT_NUMBER / ulTimerCountsForOneTick;
@@ -2345,8 +2351,8 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress,
                 /* Notify the waiters of every lock the other core flagged. prvPortSyncNotify()
                  * expects to be entered holding that lock and leaves it released. The mask carries
                  * lock *numbers*, so there is no lock_core to filter on here — NULL wakes every
-                 * waiter on the lock, which is what this path did before filtering existed and is
-                 * the conservative choice: the SDK's callers all re-check under the lock. */
+                 * waiter on every list of the lock, the conservative choice: the SDK's callers all
+                 * re-check under the lock. */
                 while( ulMask != 0 )
                 {
                     uint32_t ulLockNum = ( uint32_t ) __builtin_ctz( ulMask );
@@ -4008,19 +4014,29 @@ BaseType_t xPortIsInsideInterrupt( void )
 #endif /* #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) ) */
 /*-----------------------------------------------------------*/
 #if ( configSUPPORT_PICO_SYNC_INTEROP == 1 ) || ( configSUPPORT_PICO_TIME_INTEROP == 1 )
+/* Whole ticks until t, rounded up. Clamped to portMAX_DELAY - 1: portMAX_DELAY itself means "no
+ * timeout" to the kernel, and a wider value would be cut to its low bits. A clamped wait ends
+ * before t, which both callers tolerate: the timed lock reports "not reached" to an SDK loop that
+ * re-checks the deadline, and the SDK busy-waits whatever a sleep leaves of it. */
     static TickType_t prvGetTicksToWaitBefore( absolute_time_t t )
     {
-        int64_t xDelay = absolute_time_diff_us( get_absolute_time(), t );
+        const int64_t xDelay = absolute_time_diff_us( get_absolute_time(), t );
         const uint32_t ulTickPeriod = 1000000 / configTICK_RATE_HZ;
+        uint64_t ullTicks;
 
-        xDelay += ulTickPeriod - 1;
-
-        if( xDelay >= ulTickPeriod )
+        if( xDelay <= 0 )
         {
-            return xDelay / ulTickPeriod;
+            return 0;
         }
 
-        return 0;
+        ullTicks = ( ( ( uint64_t ) xDelay - 1U ) / ulTickPeriod ) + 1U;
+
+        if( ullTicks >= ( uint64_t ) portMAX_DELAY )
+        {
+            return portMAX_DELAY - 1U;
+        }
+
+        return ( TickType_t ) ullTicks;
     }
 #endif /* if ( configSUPPORT_PICO_SYNC_INTEROP == 1 ) || ( configSUPPORT_PICO_TIME_INTEROP == 1 ) */
 
@@ -4058,26 +4074,38 @@ BaseType_t xPortIsInsideInterrupt( void )
         return get_core_num();
     }
 
-/* Link this task into the wait list of ulLockNum. Called with that spin lock held, so the
- * enqueue is atomic with respect to the caller's condition check and to any notify. */
-    static inline void prvPortSyncEnqueue( uint32_t ulLockNum,
+/* The list of spin lock ulLockNum that the primitive pxLockCore waits and notifies on. The address is
+ * only hashed, never dereferenced: a Fibonacci multiply mixes the low address bits, in which
+ * neighbouring primitives differ, into bits 16 and up. */
+    static inline uint32_t prvPortSyncListIndex( uint32_t ulLockNum,
+                                                 const struct lock_core * pxLockCore )
+    {
+        const uint32_t ulHash = ( ( uint32_t ) ( uintptr_t ) pxLockCore * 0x9E3779B1UL ) >> 16;
+
+        return ( ulLockNum * configPICO_SYNC_WAIT_LISTS_PER_LOCK ) +
+               ( ulHash % configPICO_SYNC_WAIT_LISTS_PER_LOCK );
+    }
+
+/* Link this task into wait list ulList. Called with the list's spin lock held, so the enqueue is
+ * atomic with respect to the caller's condition check and to any notify. */
+    static inline void prvPortSyncEnqueue( uint32_t ulList,
                                            PortSyncWaiter_t * pxWaiter,
                                            const struct lock_core * pxLockCore )
     {
         pxWaiter->xTask = xTaskGetCurrentTaskHandle();
         pxWaiter->pxLockCore = pxLockCore;
-        pxWaiter->pxNext = pxPortSyncWaitLists[ ulLockNum ];
-        pxPortSyncWaitLists[ ulLockNum ] = pxWaiter;
+        pxWaiter->pxNext = pxPortSyncWaitLists[ ulList ];
+        pxPortSyncWaitLists[ ulList ] = pxWaiter;
     }
 
 /* Remove this task's node again, if a notify has not already taken it. Called with the spin lock
  * held. Must run before the waiter returns: the node is stack-allocated, and leaving it linked
  * would expose a notifier to a dead frame. Returns pdFALSE if a notifier had taken it, i.e. a
  * notification for this node is committed, if not yet delivered. */
-    static inline BaseType_t prvPortSyncDequeue( uint32_t ulLockNum,
+    static inline BaseType_t prvPortSyncDequeue( uint32_t ulList,
                                                  PortSyncWaiter_t * pxWaiter )
     {
-        PortSyncWaiter_t ** ppxLink = &pxPortSyncWaitLists[ ulLockNum ];
+        PortSyncWaiter_t ** ppxLink = &pxPortSyncWaitLists[ ulList ];
 
         while( *ppxLink != NULL )
         {
@@ -4127,10 +4155,11 @@ BaseType_t xPortIsInsideInterrupt( void )
  * handle is copied, the notifier never dereferences the node again, so the woken task is free to
  * return and reclaim its frame.
  *
- * Only waiters whose pxLockCore matches are taken; foreign waiters that merely share the striped spin
- * lock stay linked and asleep (see the note on PortSyncWaiter_t). pxLockCore NULL means "wake every
- * waiter on this lock" and exists for the cross-core path, which is handed a lock *number* out of a
- * bitmask and cannot name the primitive.
+ * Only the list pxLockCore hashes to is walked, and only waiters whose pxLockCore matches are taken;
+ * foreign waiters that merely share the striped spin lock and the hash stay linked and asleep (see
+ * the note on PortSyncWaiter_t). pxLockCore NULL means "wake every waiter on every list of this lock"
+ * and exists for the cross-core path, which is handed a lock *number* out of a bitmask and cannot
+ * name the primitive.
  *
  * A copied handle stays valid until it is delivered because the task it names cannot be freed in
  * between: each pass counts itself in ulPortSyncNotifiesInFlight[] before it takes a node, and
@@ -4150,11 +4179,16 @@ BaseType_t xPortIsInsideInterrupt( void )
     {
         BaseType_t xHigherPriorityTaskWoken = pdFALSE;
         BaseType_t xMoreWaiters;
+        /* The lists to walk: the primitive's own, or for NULL every list of the lock. */
+        uint32_t ulList = ( pxLockCore != NULL ) ? prvPortSyncListIndex( ulLockNum, pxLockCore )
+                                                 : ( ulLockNum * configPICO_SYNC_WAIT_LISTS_PER_LOCK );
+        const uint32_t ulLastList = ( pxLockCore != NULL ) ? ulList
+                                                           : ( ulList + configPICO_SYNC_WAIT_LISTS_PER_LOCK - 1U );
 
         do
         {
             TaskHandle_t xBatch[ portPICO_SYNC_NOTIFY_BATCH ];
-            PortSyncWaiter_t ** ppxLink = &pxPortSyncWaitLists[ ulLockNum ];
+            PortSyncWaiter_t ** ppxLink = &pxPortSyncWaitLists[ ulList ];
             PortSyncWaiter_t * pxRest;
             UBaseType_t uxCount = 0;
             UBaseType_t i;
@@ -4181,11 +4215,11 @@ BaseType_t xPortIsInsideInterrupt( void )
                 }
             }
 
-            /* "More waiters" must mean more *matching* ones. Taking it to mean "list not empty", as
-             * it did while every waiter was woken, would spin this loop forever the moment a foreign
-             * waiter shares the lock: the next pass would take nothing and find the list non-empty
-             * again. Everything before ppxLink has already been taken or skipped, so scanning from
-             * there is enough. */
+            /* "More waiters" must mean more *matching* ones. "List not empty" would spin this loop
+             * forever the moment a foreign waiter shares the list: the next pass would take nothing
+             * and find the list non-empty again. Everything before ppxLink has already been taken or
+             * skipped, so scanning from there is enough. With this list done, the NULL case moves on
+             * to the next non-empty list of the lock. */
             xMoreWaiters = pdFALSE;
 
             for( pxRest = *ppxLink; pxRest != NULL; pxRest = pxRest->pxNext )
@@ -4194,6 +4228,16 @@ BaseType_t xPortIsInsideInterrupt( void )
                 {
                     xMoreWaiters = pdTRUE;
                     break;
+                }
+            }
+
+            while( ( xMoreWaiters == pdFALSE ) && ( ulList < ulLastList ) )
+            {
+                ulList++;
+
+                if( pxPortSyncWaitLists[ ulList ] != NULL )
+                {
+                    xMoreWaiters = pdTRUE;
                 }
             }
 
@@ -4236,11 +4280,12 @@ BaseType_t xPortIsInsideInterrupt( void )
                                        uint32_t ulSave,
                                        TickType_t xTicksToWait )
     {
+        const uint32_t ulList = prvPortSyncListIndex( ulLockNum, pxKey );
         PortSyncWaiter_t xWaiter;
         uint32_t ulNotified;
         BaseType_t xLinked;
 
-        prvPortSyncEnqueue( ulLockNum, &xWaiter, pxKey );
+        prvPortSyncEnqueue( ulList, &xWaiter, pxKey );
         spin_unlock( pxSpinLock, ulSave );
 
         /* Clear-on-exit: a surplus count would only cause a spurious return later, which the SDK
@@ -4249,7 +4294,7 @@ BaseType_t xPortIsInsideInterrupt( void )
         ulNotified = ulTaskNotifyTakeIndexed( configPICO_SYNC_NOTIFY_INDEX, pdTRUE, xTicksToWait );
 
         ulSave = spin_lock_blocking( pxSpinLock );
-        xLinked = prvPortSyncDequeue( ulLockNum, &xWaiter );
+        xLinked = prvPortSyncDequeue( ulList, &xWaiter );
         spin_unlock( pxSpinLock, ulSave );
 
         /* Timed out, but a notifier took the node in the meantime: its notification is committed and
@@ -4280,14 +4325,15 @@ BaseType_t xPortIsInsideInterrupt( void )
     void vPortSyncCleanUpTask( void * pxTCB ) /* PRIVILEGED_FUNCTION */
     {
         uint32_t ulLockNum;
+        uint32_t ulList;
 
-        for( ulLockNum = 0; ulLockNum < NUM_SPIN_LOCKS; ulLockNum++ )
+        for( ulList = 0; ulList < ( NUM_SPIN_LOCKS * configPICO_SYNC_WAIT_LISTS_PER_LOCK ); ulList++ )
         {
-            if( __atomic_load_n( &pxPortSyncWaitLists[ ulLockNum ], __ATOMIC_RELAXED ) != NULL )
+            if( __atomic_load_n( &pxPortSyncWaitLists[ ulList ], __ATOMIC_RELAXED ) != NULL )
             {
-                spin_lock_t * pxSpinLock = spin_lock_instance( ulLockNum );
+                spin_lock_t * pxSpinLock = spin_lock_instance( ulList / configPICO_SYNC_WAIT_LISTS_PER_LOCK );
                 uint32_t ulSave = spin_lock_blocking( pxSpinLock );
-                PortSyncWaiter_t ** ppxLink = &pxPortSyncWaitLists[ ulLockNum ];
+                PortSyncWaiter_t ** ppxLink = &pxPortSyncWaitLists[ ulList ];
 
                 while( *ppxLink != NULL )
                 {
@@ -4349,12 +4395,11 @@ BaseType_t xPortIsInsideInterrupt( void )
              * that happens after this method is called.
              *
              * The moment we unlock the spin lock, other tasks can run, so we must be sure that a
-             * notify occurring from here on cannot be missed. Earlier RP2xxx ports tried to hold
-             * interrupts off until the task had actually blocked, hooking the re-enable inside the
-             * kernel wait call; that was a hack, and interrupts were re-enabled at other points in
-             * that call anyway.
+             * notify occurring from here on cannot be missed. Holding interrupts off until the task
+             * has actually blocked cannot achieve that, because the kernel wait call re-enables
+             * them at points of its own.
              *
-             * The mechanism below removes the need for it: this task is already linked into the
+             * The mechanism below needs no such hold: this task is already linked into the
              * lock's wait list, and it was linked there under the very spin lock the caller used to
              * test its condition. A notify racing with us therefore either has not yet taken the
              * lock — in which case it will find us on the list — or has already taken us off it and
@@ -4450,13 +4495,10 @@ BaseType_t xPortIsInsideInterrupt( void )
             }
             else
             {
-                /* Yield only if we did not block. Upstream yields unconditionally ("we do not want
-                 * to hog the core"), which made sense while the wait could return without ever
-                 * descheduling. It no longer can: when uxTicksToWait was non-zero, prvPortSyncWait()
-                 * has already given up the core and come back on a notification, so the yield adds a
-                 * full PendSV round trip that switches to nobody. 
-                 * The uxTicksToWait == 0 case still yields, which is the case the original comment was
-                 * about. */
+                /* Yield only if we did not block, so as not to hog the core. When uxTicksToWait was
+                 * non-zero, prvPortSyncWait() has already given up the core and come back on a
+                 * notification, and a yield would add a full PendSV round trip that switches to
+                 * nobody. */
                 if( xBlocked == pdFALSE )
                 {
                     portYIELD();
@@ -4498,8 +4540,7 @@ BaseType_t xPortIsInsideInterrupt( void )
             #endif /* configNUMBER_OF_CORES == 1 */
 
             /* The wait lists need no construction — they are statically zero-initialised, and
-             * nothing else is required, so unlike the event group this replaced there is no kernel
-             * object to create before the scheduler exists. */
+             * there is no kernel object to create before the scheduler exists. */
         }
     #endif /* if ( configSUPPORT_PICO_SYNC_INTEROP == 1 ) */
 #endif /* configSUPPORT_PICO_SYNC_INTEROP */

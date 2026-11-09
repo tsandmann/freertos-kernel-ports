@@ -398,10 +398,17 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "   stmdb r1!, {r2-r11}                             \n" /* Store on the stack - PSPLIM, LR and registers that are not automatically saved. */
             "                                                   \n"
             #if portUSE_DCP_SAVE_RESTORE
+            /* The DCP state goes below the saved context, where neither the hardware's PSPLIM check
+             * nor the saved top of stack covers it. It is stored only if it stays at or above PSPLIM
+             * (still in r2); otherwise the task has overflowed, and the kernel's stack check -- whose
+             * portSTACK_LIMIT_PADDING is these six words -- reports it in vTaskSwitchContext(). */
             "   mrrc2 p4,#0,r4,r5,c8                            \n" /* PXMD r4, r5 */
             "   mrrc2 p4,#0,r6,r7,c9                            \n" /* PYMD r6, r7 */
             "   mrrc2 p4,#0,r8,r9,c10                           \n" /* REFD r8, r9 */
-            "   stmdb r1, {r4-r9}                               \n" /* Store DCP state on the stack; don't update r1 as we want the stack frame to be normal for smart debuggers */
+            "   sub r0, r1, #24                                 \n" /* r0 = lowest address of the DCP state. */
+            "   cmp r0, r2                                      \n" /* Below PSPLIM? */
+            "   it hs                                           \n"
+            "   stmdbhs r1, {r4-r9}                             \n" /* Store DCP state on the stack; don't update r1 as we want the stack frame to be normal for smart debuggers */
             #endif /* portUSE_DIVIDER_SAVE_RESTORE */
 
             #if ( configNUMBER_OF_CORES == 1)
@@ -436,11 +443,14 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "   ldr r0, [r1]                                    \n" /* The first item in pxCurrentTCB is the task top of stack. r0 now points to the top of stack. */
             "                                                   \n"
             #if portUSE_DCP_SAVE_RESTORE
-            "   subs r0, r0, #24                                \n" /* the DCP state is below the stored stack pointer */
-            "   ldmia r0!, {r4-r9}                              \n" /* Read DCP state from stack */
-            "   mcrr p4,#0,r4,r5,c0                             \n" /* WXMD r4, r5 */
-            "   mcrr p4,#0,r6,r7,c1                             \n" /* WYMD r6, r7 */
-            "   mcrr p4,#0,r8,r9,c2                             \n" /* WEFD r8, r9 */
+            "   ldr r2, [r0]                                    \n" /* r2 = PSPLIM, the first word of the saved context. */
+            "   sub r3, r0, #24                                 \n" /* the DCP state is below the stored stack pointer */
+            "   cmp r3, r2                                      \n" /* Saved only if it was not below PSPLIM. */
+            "   itttt hs                                        \n"
+            "   ldmiahs r3, {r4-r9}                             \n" /* Read DCP state from stack */
+            "   mcrrhs p4,#0,r4,r5,c0                           \n" /* WXMD r4, r5 */
+            "   mcrrhs p4,#0,r6,r7,c1                           \n" /* WYMD r6, r7 */
+            "   mcrrhs p4,#0,r8,r9,c2                           \n" /* WEFD r8, r9 */
             #endif /* portUSE_DIVIDER_SAVE_RESTORE */
 
             "   ldmia r0!, {r2-r11}                             \n" /* Read from stack - r2 = PSPLIM, r3 = LR and r4-r11 restored. */

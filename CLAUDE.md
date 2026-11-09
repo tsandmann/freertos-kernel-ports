@@ -44,8 +44,8 @@ Eight fixes on top of upstream, all in `GCC/RP2350_ARM_NTZ/non_secure/` (plus a 
    itself on the event group while still holding the spin lock under which it checked the caller's
    condition.
 
-   The port now keeps **one wait list per spin lock** (`pxPortSyncWaitLists[NUM_SPIN_LOCKS]`, 128 B)
-   and parks each waiter on a **direct task notification**. A notification is per-task state with a
+   The port keeps **wait lists keyed on the spin lock** and parks each waiter on a **direct task
+   notification**. A notification is per-task state with a
    counter, not a shared bit, so the window disappears: the waiter links a stack-allocated node into
    the list *under the very spin lock the caller used to test its condition*, releases it, and only
    then waits — a notify landing in between has already bumped the counter, so
@@ -110,7 +110,7 @@ Eight fixes on top of upstream, all in `GCC/RP2350_ARM_NTZ/non_secure/` (plus a 
    paths are `do { … } while (true)` loops, that is a full extra block/wake round each, run on the
    notifier's core.
 
-   Waiters now record the `lock_core` they wait on and the notify skips non-matching nodes. Safe
+   Waiters record the `lock_core` they wait on and the notify skips non-matching nodes. Safe
    because every SDK primitive pairs wait and notify on the same `lock_core` (`&sem->core`,
    `&mtx->core`, `&q->core`, `&sleep_notifier`) — stricter than the SDK's own default (a global
    `__sev()`), never looser. **`xMoreWaiters` had to change meaning** to "more *matching* waiters",
@@ -232,7 +232,9 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
    `ulPortLockGetCurrentOwnerId()` returns `ulTaskSerial | 0x80000000` for a task instead of its TCB
    address — never reused, so a lock stranded by a deleted task is not inherited by the next task at
    the same address, and no privileged address reaches unprivileged code through the owner-id system
-   call. The plain port keeps the TCB address (it has no serial).
+   call. The plain port keeps the TCB address, and with it the gap the serial closes: a task deleted
+   while it holds a `recursive_mutex` leaves its owner id behind for the next task allocated at the same
+   address.
 9. **Access control list: application system calls and inheritance** — for consumers with
    `configENABLE_ACCESS_CONTROL_LIST = 1`. `xPortIsAuthorizedToAccessKernelObject()` also grants while
    `portTASK_IN_APP_SYSTEM_CALL_FLAG` is set: consumer code inside an application system call uses
@@ -341,6 +343,20 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
       read for a consumer override.
 
     Depends on steps 10, 11 and 18.
+20. **pico_sync wait lists per primitive, one recursive-lock record, plain-port stack and tick
+    fixes** — both variants unless noted.
+    - *Wait lists.* `pxPortSyncWaitLists[]` holds `configPICO_SYNC_WAIT_LISTS_PER_LOCK` lists per spin
+      lock, and `prvPortSyncListIndex()` picks one by a Fibonacci hash of the `lock_core` address.
+    - *Recursive lock record.* `vPortRecursiveLock()` stays `static inline` in `portmacro.h`, because every
+      critical section takes and releases both kernel locks.
+    - *Tick core.* `configTICK_CORE` must be below `configNUMBER_OF_CORES`.
+    - *Timed waits.* `prvGetTicksToWaitBefore()` rounds up without adding to the `int64_t` delay and
+      clamps to `portMAX_DELAY - 1`.
+    - *DCP state, plain port only.* `PendSV_Handler()` stores the six DCP words below the saved context
+      only if they stay at or above PSPLIM, and restores them under the same condition; an overflow
+      there is reported by the kernel's stack check, whose `portSTACK_LIMIT_PADDING` is those six words.
+
+    Depends on steps 8 and 11 for the shape of the pico_sync code.
 
 Fork tags are `<kernel version>_<fork revision>`: a rebase onto a newer upstream bumps the suffix, a
 kernel-pin move changes the prefix and restarts the suffix.
@@ -356,7 +372,8 @@ kernel ≥ V11.2.0 (SMP lock macros take `xCoreID`) and pico-sdk ≥ 2.0.0.
   `portGET_CORE_ID()` maps to `get_core_num()` when `configNUMBER_OF_CORES != 1`.
 - `non_secure/rp2040_config.h` — port-level knobs (`configSUPPORT_PICO_SYNC_INTEROP`,
   `configSUPPORT_PICO_TIME_INTEROP`, `configTICK_CORE`, `configSMP_SPINLOCK_0/1`,
-  `configUSE_DYNAMIC_EXCEPTION_HANDLERS`). Distinct from the consumer's `FreeRTOSConfig.h`.
+  `configUSE_DYNAMIC_EXCEPTION_HANDLERS`, `configPICO_SYNC_NOTIFY_INDEX`,
+  `configPICO_SYNC_WAIT_LISTS_PER_LOCK`). Distinct from the consumer's `FreeRTOSConfig.h`.
 - `non_secure/freertos_sdk_config.h` — injected into every SDK TU; this is what makes SDK
   `pico_sync` primitives and `sleep_*` interoperate with FreeRTOS tasks.
 - `library.cmake` — defines the INTERFACE targets `FreeRTOS-Kernel-Core`, `FreeRTOS-Kernel`

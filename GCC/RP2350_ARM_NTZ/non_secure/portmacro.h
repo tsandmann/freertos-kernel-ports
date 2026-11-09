@@ -176,7 +176,7 @@ portFORCE_INLINE static void vPortClearInterruptMaskInline( uint32_t ulMask )
 #error "Invalid number of cores specified in config!"
 #endif
 
-#if ( configTICK_CORE < 0 || configTICK_CORE > configNUMBER_OF_CORES )
+#if ( configTICK_CORE < 0 || configTICK_CORE >= configNUMBER_OF_CORES )
 #error "Invalid tick core specified in config!"
 #endif
 /* FreeRTOS core id is always zero based, so always 0 if we're running on only one core */
@@ -214,17 +214,20 @@ extern volatile uint32_t ulCriticalNestings[ configNUMBER_OF_CORES ];
 
 #define portRTOS_SPINLOCK_COUNT    2
 
-/* Note this is a single method with uxAcquire parameter since we have
- * static vars, the method is always called with a compile time constant for
- * uxAcquire, and the compiler should do the right thing! */
+/* The owner and recursion record of the two kernel spin locks: one per image, defined in port.c.
+ * vPortRecursiveLock() is inline because every critical section takes and releases both locks; its
+ * record must not be, or every translation unit that expands the lock macros would keep one of
+ * its own. */
+extern volatile uint8_t ucOwnedByCore[ portMAX_CORE_COUNT ][ portRTOS_SPINLOCK_COUNT ];
+extern volatile uint8_t ucRecursionCountByLock[ portRTOS_SPINLOCK_COUNT ];
+
+/* Note this is a single method with uxAcquire parameter; it is always called with a compile
+ * time constant for uxAcquire, and the compiler should do the right thing! */
 static inline void vPortRecursiveLock( BaseType_t xCoreID,
                                        uint32_t ulLockNum,
                                        spin_lock_t * pxSpinLock,
                                        BaseType_t uxAcquire )
 {
-    static volatile uint8_t ucOwnedByCore[ portMAX_CORE_COUNT ][portRTOS_SPINLOCK_COUNT];
-    static volatile uint8_t ucRecursionCountByLock[ portRTOS_SPINLOCK_COUNT ];
-
     configASSERT( ulLockNum < portRTOS_SPINLOCK_COUNT );
 
     if( uxAcquire )
