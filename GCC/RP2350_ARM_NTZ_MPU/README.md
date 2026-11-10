@@ -216,6 +216,11 @@ two privilege levels:
 
 (The sibling non-MPU port requires `configENABLE_MPU 0` instead.)
 
+`configSYSTEM_CALL_STACK_SIZE` is the default only. An unprivileged task's system call stack is
+allocated when it is created, with the size its creator set through
+`ulPortSetChildSystemCallStackWords()` (`portmacrocommon.h`), 0 meaning the default; a privileged task
+has none.
+
 You can set the following to enable save/restore of FPU state (you should set this is you are using floating point operations)
 
 ```c

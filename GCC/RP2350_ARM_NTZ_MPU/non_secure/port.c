@@ -2103,6 +2103,53 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress,
 #endif /* configENABLE_MPU == 1 */
 /*-----------------------------------------------------------*/
 
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+/* The size for creations made before the scheduler runs, when there is no calling task to hold it. */
+    PRIVILEGED_DATA static uint32_t ulPortPreSchedulerChildSystemCallStackWords = 0UL;
+
+/* The system call stack size, in words, for a task the calling task creates: its
+ * xMPU_SETTINGS::ulChildSystemCallStackWords, or before the scheduler runs the value set from
+ * main(), with 0 meaning configSYSTEM_CALL_STACK_SIZE. Called from pxPortInitialiseStack(), which runs
+ * synchronously in the creator's context -- the same reasoning as the lineage stamp in
+ * vPortStoreTaskMPUSettings(). */
+    static uint32_t prvPortChildSystemCallStackWords( void ) PRIVILEGED_FUNCTION;
+
+    static uint32_t prvPortChildSystemCallStackWords( void ) /* PRIVILEGED_FUNCTION */
+    {
+        uint32_t ulWords = ulPortPreSchedulerChildSystemCallStackWords;
+
+        if( xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED )
+        {
+            ulWords = xTaskGetMPUSettings( NULL )->ulChildSystemCallStackWords;
+        }
+
+        return ( ulWords != 0UL ) ? ulWords : ( uint32_t ) configSYSTEM_CALL_STACK_SIZE;
+    }
+
+    uint32_t ulPortSetChildSystemCallStackWords( uint32_t ulWords ) PRIVILEGED_FUNCTION;
+
+    uint32_t ulPortSetChildSystemCallStackWords( uint32_t ulWords ) /* PRIVILEGED_FUNCTION */
+    {
+        uint32_t * pulField = &ulPortPreSchedulerChildSystemCallStackWords;
+        uint32_t ulPrevious;
+
+        if( xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED )
+        {
+            pulField = &( xTaskGetMPUSettings( NULL )->ulChildSystemCallStackWords );
+        }
+
+        /* Only the calling task writes its own field and only it reads it, so neither a lock nor an
+         * atomic is needed: the task may migrate between the two lines, but it stays the same task. */
+        ulPrevious = *pulField;
+        *pulField = ulWords;
+
+        return ulPrevious;
+    }
+
+#endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
+/*-----------------------------------------------------------*/
+
 #if ( configENABLE_MPU == 1 )
 
     StackType_t * pxPortInitialiseStack( StackType_t * pxTopOfStack,
@@ -2211,12 +2258,15 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress,
             {
                 if( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer == NULL )
                 {
+                    /* The size is the creator's choice (ulPortSetChildSystemCallStackWords()). */
+                    const uint32_t ulWords = prvPortChildSystemCallStackWords();
+
                     xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer =
-                        ( uint32_t * ) pvPortMalloc( ( size_t ) configSYSTEM_CALL_STACK_SIZE * sizeof( uint32_t ) );
+                        ( uint32_t * ) pvPortMalloc( ( size_t ) ulWords * sizeof( uint32_t ) );
 
                     if( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer != NULL )
                     {
-                        xMPUSettings->xSystemCallStackInfo.ulSystemCallStackWords = ( uint32_t ) configSYSTEM_CALL_STACK_SIZE;
+                        xMPUSettings->xSystemCallStackInfo.ulSystemCallStackWords = ulWords;
                     }
                 }
             }

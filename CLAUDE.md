@@ -53,8 +53,7 @@ Eight fixes on top of upstream, all in `GCC/RP2350_ARM_NTZ/non_secure/` (plus a 
    out under the lock and notifying with it released (`prvPortSyncNotify()`): a notifier never
    dereferences a node after publishing it, and a waiter that returns unlinks under the lock first.
    A waiter that is deleted while it waits never returns — fix 8 covers that case. Notifying with
-   the lock released also keeps the *striped → SMP* lock ordering out of the port, same reason as
-   before.
+   the lock released also keeps the *striped → SMP* lock ordering out of the port.
    The index is `configPICO_SYNC_NOTIFY_INDEX` (`rp2040_config.h`, defaults to the last array
    entry). **It must be free on every task**, since malloc and stdio can block in an SDK primitive —
    the consumer sets `configTASK_NOTIFICATION_ARRAY_ENTRIES` accordingly.
@@ -259,7 +258,7 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     refused a privileged target, its own recorded child included. `MPU_xPortTaskDeleteSettled()`
     waits for the task to leave its application system call first; `vSystemCallEnter()` parks a marked task
     instead of entering the next one. `port.c` keeps every task's settings on a list
-    for the revocation walk, takes the critical section around every list write,  and `ulSystemCallExit()` 
+    for the revocation walk, takes the critical section around every list write, and `ulSystemCallExit()` 
     copies back the frame size the call was entered with and drops the implementation's FP state when a call
     entered without one. Depends on steps 5, 7 and 9.
 12. **Address wait** — MPU variant, opt-in through `configPICO_ADDRESS_WAIT_NOTIFY_INDEX`.
@@ -318,7 +317,6 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     Independent of the other steps except for the restore-path shape of step 10.
 19. **System call boundary, handles and the restore fast path** — MPU variant only.
     - *Refused SVCs fault.* A refused SVC does not return behind its `svc`.
-    - *System call entry and exit.*
     - *Restore fast path.* `xMPU_SETTINGS::ulRegionGeneration` comes from one counter in
       `vPortStoreTaskMPUSettings()`, and a restore path programs the MPU only when it differs from
       `ulPortProgrammedRegionGeneration[core]`.
@@ -357,6 +355,13 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
       there is reported by the kernel's stack check, whose `portSTACK_LIMIT_PADDING` is those six words.
 
     Depends on steps 8 and 11 for the shape of the pico_sync code.
+21. **System call stack size per task** — MPU variant only. `xMPU_SETTINGS` gains
+    `ulChildSystemCallStackWords`, set by `ulPortSetChildSystemCallStackWords()` for the calling task
+    (before the scheduler runs, a port static stands in for it); `pxPortInitialiseStack()` sizes a new
+    unprivileged task's system call stack from the creator's value, 0 meaning
+    `configSYSTEM_CALL_STACK_SIZE`. Read in the creator's context, like the lineage stamp; not
+    inherited -- a new task starts at 0. What a creator may ask for on an unprivileged task's behalf is
+    the consumer's policy. Depends on step 7.
 
 Fork tags are `<kernel version>_<fork revision>`: a rebase onto a newer upstream bumps the suffix, a
 kernel-pin move changes the prefix and restarts the suffix.

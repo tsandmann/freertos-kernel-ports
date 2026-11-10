@@ -274,7 +274,8 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
              * a state the code has to carry: vSystemCallEnter() refuses a system call without a
              * stack rather than writing through the null pointer. */
             uint32_t * pulSystemCallStackBuffer; /**< the run, or NULL for a privileged task */
-            uint32_t ulSystemCallStackWords;     /**< its length in words, 0 for a privileged task */
+            uint32_t ulSystemCallStackWords;     /**< its length in words, 0 for a privileged task; the creator's
+                                                  *   choice, see ulPortSetChildSystemCallStackWords() */
             uint32_t * pulSystemCallStack;
             uint32_t * pulSystemCallStackLimit;
             uint32_t * pulTaskStack;
@@ -485,6 +486,13 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * created, so a task that inherits a dead one's address starts at 0. See prvPortTaskExternalIndex() in
  * mpu_wrappers_v2_smp.c and xPortGetCurrentTaskExternalHandle(). */
             uint32_t ulExternalHandle;
+
+/* The system call stack, in words, of the unprivileged tasks this task creates; 0 means
+ * configSYSTEM_CALL_STACK_SIZE. Read by pxPortInitialiseStack() in the creating task's context, written
+ * only by ulPortSetChildSystemCallStackWords() for the task that calls it. A task creates one child at
+ * a time, so a value set around a create is the one that create reads. Not inherited: a new task
+ * starts at 0. */
+            uint32_t ulChildSystemCallStackWords;
         #endif
     } xMPU_SETTINGS;
 
@@ -604,6 +612,26 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * mode, or interrupts masked.
  */
         struct tskTaskControlBlock * xPortGetCurrentTaskExternalHandle( void ) /* PRIVILEGED_FUNCTION */;
+
+/**
+ * @brief Set the system call stack size of the unprivileged tasks the calling task creates.
+ *
+ * Applies to every create that follows, until the next call -- so a creator that wants one size for
+ * one child sets it, creates, and restores the value this returned. Before the scheduler runs there
+ * is no calling task, and the value is the one creations from main() get.
+ *
+ * Taken as given, beyond 0 meaning configSYSTEM_CALL_STACK_SIZE: a privileged caller decides, and a
+ * stack too small for the system calls its task makes ends in a PSPLIM fault inside one of them. A
+ * request on an unprivileged task's behalf is bounded by whoever makes it. The allocation is made at
+ * the create, from the privileged heap; when it fails the task has no system call stack, exactly as
+ * with the default size.
+ *
+ * Privileged callers only.
+ *
+ * @param ulWords the size in words, 0 for configSYSTEM_CALL_STACK_SIZE.
+ * @return the previous value.
+ */
+        uint32_t ulPortSetChildSystemCallStackWords( uint32_t ulWords ) /* PRIVILEGED_FUNCTION */;
 
 /* For the task delete claim in mpu_wrappers_v2_smp.c only, inside its critical section: wakes an
  * address wait and a pico_sync wait of xTask (an internal handle), so that a task a deleter waits for
