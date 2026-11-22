@@ -2263,7 +2263,13 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress,
              * without a system call stack: ulSystemCallStackWords stays 0 and vSystemCallEnter()
              * refuses every call rather than writing a frame through NULL. Whoever creates the task
              * can tell from the pointer and delete it before it first runs, which is how a creation
-             * on an unprivileged task's behalf turns exhaustion into an error instead of a halt. */
+             * on an unprivileged task's behalf turns exhaustion into an error instead of a halt.
+             *
+             * A fresh run is filled with portSYSTEM_CALL_STACK_FILL_WORD, so that its high-water mark
+             * can be read at any time and is taken when it is released (vPortFreeSystemCallStack()).
+             * The fill byte repeats within the word, which is what lets memset() do it. */
+            xMPUSettings->xSystemCallStackInfo.ulSystemCallStackUnusedWordsAtFree = UINT32_MAX;
+
             if( xRunPrivileged == pdFALSE )
             {
                 if( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer == NULL )
@@ -2277,6 +2283,9 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress,
                     if( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer != NULL )
                     {
                         xMPUSettings->xSystemCallStackInfo.ulSystemCallStackWords = ulWords;
+                        ( void ) memset( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer,
+                                         ( int ) ( portSYSTEM_CALL_STACK_FILL_WORD & 0xffUL ),
+                                         ( size_t ) ulWords * sizeof( uint32_t ) );
                     }
                 }
             }
@@ -2821,9 +2830,21 @@ void vPortFreeSystemCallStack( void * pxTCB ) PRIVILEGED_FUNCTION;
 void vPortFreeSystemCallStack( void * pxTCB ) /* PRIVILEGED_FUNCTION */
 {
     xMPU_SETTINGS * pxSettings = xTaskGetMPUSettings( ( TaskHandle_t ) pxTCB );
+    uint32_t ulUnused = 0UL;
 
     if( pxSettings->xSystemCallStackInfo.pulSystemCallStackBuffer != NULL )
     {
+        /* The high-water mark, kept in the TCB for the consumer's hook, which runs after this
+         * (portCLEAN_UP_TCB()). The run grows downwards from its top, so the words never reached
+         * are the ones from index 0 upwards. */
+        while( ( ulUnused < pxSettings->xSystemCallStackInfo.ulSystemCallStackWords ) &&
+               ( pxSettings->xSystemCallStackInfo.pulSystemCallStackBuffer[ ulUnused ] == portSYSTEM_CALL_STACK_FILL_WORD ) )
+        {
+            ulUnused++;
+        }
+
+        pxSettings->xSystemCallStackInfo.ulSystemCallStackUnusedWordsAtFree = ulUnused;
+
         vPortFree( pxSettings->xSystemCallStackInfo.pulSystemCallStackBuffer );
 
         pxSettings->xSystemCallStackInfo.pulSystemCallStackBuffer = NULL;

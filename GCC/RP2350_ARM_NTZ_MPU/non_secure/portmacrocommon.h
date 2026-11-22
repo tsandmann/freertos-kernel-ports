@@ -281,7 +281,22 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
             uint32_t * pulTaskStack;
             uint32_t ulLinkRegisterAtSystemCallEntry;
             uint32_t ulStackLimitRegisterAtSystemCallEntry;
+
+            /* RP2350 fork: the run's high-water mark, taken where the run is released. The run is
+             * painted with portSYSTEM_CALL_STACK_FILL_WORD when it is allocated, and
+             * vPortFreeSystemCallStack() counts the words that still hold the pattern -- the ones
+             * the task never reached -- into this field just before it frees the run. It is the
+             * one figure about the run that outlives it: portCLEAN_UP_TCB() calls the consumer's
+             * vPortCleanUpTCB() after the release, and the TCB holding this field is still there
+             * at that point. UINT32_MAX while the run exists and for a task that never had one. */
+            uint32_t ulSystemCallStackUnusedWordsAtFree;
         } xSYSTEM_CALL_STACK_INFO;
+
+/* The word a fresh system call stack is filled with, so that the words a task never reached can be
+ * counted: by vPortFreeSystemCallStack() when the run is released, and by anyone measuring a live
+ * task (pico_frtos_syscall_stack_unused_words() in pico-utils). The kernel's own stack fill byte
+ * repeated, so a memory dump reads the same way for both stacks. */
+        #define portSYSTEM_CALL_STACK_FILL_WORD    ( 0xa5a5a5a5UL )
 
     #endif /* configUSE_MPU_WRAPPERS_V1 == 0 */
 
