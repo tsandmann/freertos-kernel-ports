@@ -316,7 +316,8 @@ The fork is a stack, and a rebase onto a newer upstream re-applies it in this or
     after the bursts and before the enable -- the only moment that RAM is writable. 
     Independent of the other steps except for the restore-path shape of step 10.
 19. **System call boundary, handles and the restore fast path** — MPU variant only.
-    - *Refused SVCs fault.* A refused SVC does not return behind its `svc`.
+    - *Refused SVCs fault.* A refused SVC does not return behind its `svc`. One taken in handler mode
+      keeps the exception number in the rewritten xPSR, which a return to handler mode requires.
     - *Restore fast path.* `xMPU_SETTINGS::ulRegionGeneration` comes from one counter in
       `vPortStoreTaskMPUSettings()`, and a restore path programs the MPU only when it differs from
       `ulPortProgrammedRegionGeneration[core]`.

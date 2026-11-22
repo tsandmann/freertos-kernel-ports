@@ -167,6 +167,7 @@ typedef void ( * portISR_t )( void );
  * @brief Constants used during system call enter and exit.
  */
 #define portPSR_STACK_PADDING_MASK              ( 1UL << 9UL )
+#define portPSR_EXCEPTION_NUMBER_MASK           ( 0x1FFUL )
 #define portEXC_RETURN_STACK_FRAME_TYPE_MASK    ( 1UL << 4UL )
 #define portEXC_RETURN_PROCESS_STACK_MASK       ( 1UL << 2UL ) /* RP2350 fork: the frame is on PSP, i.e. thread mode on the process stack. */
 /*-----------------------------------------------------------*/
@@ -1659,10 +1660,19 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress,
         /* RP2350 fork: a system call is a thread on its process stack calling down. An SVC taken from
          * handler mode, or from a thread on the main stack, is none: there is no task whose system
          * call stack it could run on -- before the scheduler starts there is not even a current TCB --
-         * so this is checked before anything else is read. */
+         * so this is checked before anything else is read.
+         *
+         * From handler mode the return goes back into the interrupted handler, and the hardware
+         * refuses a return to handler mode whose stacked xPSR carries no exception number (INVPC)
+         * instead of executing the stub. So the exception number goes back into the frame that
+         * prvPortRejectSystemCall() rewrote. This frame is on the main stack, which no task can
+         * write; a thread on the main stack stacked 0 there, and gets 0 back. */
         if( ( ulLR & portEXC_RETURN_PROCESS_STACK_MASK ) == 0UL )
         {
+            const uint32_t ulExceptionNumber = pulTaskStack[ portOFFSET_TO_PSR ] & portPSR_EXCEPTION_NUMBER_MASK;
+
             prvPortRejectSystemCall( pulTaskStack, ucSystemCallNumber, portSYSTEM_CALL_REJECTED_HANDLER_MODE );
+            pulTaskStack[ portOFFSET_TO_PSR ] |= ulExceptionNumber;
             return;
         }
 
