@@ -72,10 +72,6 @@
 #define portUSE_DCP_SAVE_RESTORE 1
 #endif
 
-#if portUSE_DCP_SAVE_RESTORE
-#define portSTACK_LIMIT_PADDING 6
-#endif
-
 /* ARMv8-M common port configurations. */
 #include "portmacrocommon.h"
 /*-----------------------------------------------------------*/
@@ -96,12 +92,20 @@
  * and every portDISABLE_INTERRUPTS() pays a bl into flash plus the return. They are written that way
  * for the MPU build, where they must live in the privileged_functions section -- an inline copy
  * would land in whatever section its caller sits in, and an unprivileged caller's "msr basepri" is
- * silently ignored by the hardware, so the critical section would simply not happen. This port
- * therefore keeps the inline copies only for the non-MPU build, where the sibling port
- * (RP2350_ARM_NTZ) is the reference and the call buys nothing; with configENABLE_MPU == 1 the
- * out-of-line portasm.c versions from portmacrocommon.h are used unchanged.
+ * silently ignored by the hardware, so the critical section would simply not happen. Out of line, the
+ * same caller faults on the call instead.
+ *
+ * That objection holds for code that may run unprivileged, and the kernel's and the port's own
+ * translation units are not such code: the consumer's linker script places their functions in
+ * privileged flash, which an unprivileged task cannot execute. The one exception, prvTaskExitError(),
+ * calls ulSetInterruptMask() by name for exactly this reason. Those
+ * units, and only those, define MPU_WRAPPERS_INCLUDED_FROM_API_FILE while they include the kernel
+ * headers, so they get the inline copies, as the non-MPU build does everywhere; every other unit
+ * keeps the out-of-line portasm.c versions. That covers vTaskEnterCritical() and its siblings in
+ * tasks.c, where most critical sections end up. A consumer unit that defines the macro for itself
+ * gets the inline copies too, and must then never run unprivileged.
  * Same instructions and the same barriers as portasm.c, only without the call. */
-#if ( configENABLE_MPU == 0 )
+#if ( configENABLE_MPU == 0 ) || defined( MPU_WRAPPERS_INCLUDED_FROM_API_FILE )
 
 portFORCE_INLINE static uint32_t ulPortSetInterruptMaskInline( void )
 {
@@ -133,14 +137,14 @@ portFORCE_INLINE static void vPortClearInterruptMaskInline( uint32_t ulMask )
     );
 }
 
-#else /* configENABLE_MPU == 0 */
+#else /* ( configENABLE_MPU == 0 ) || defined( MPU_WRAPPERS_INCLUDED_FROM_API_FILE ) */
 
-/* The MPU build routes both through the out-of-line portasm.c versions, which portmacrocommon.h
- * already declares as PRIVILEGED_FUNCTIONs. */
+/* Code that may run unprivileged routes both through the out-of-line portasm.c versions, which
+ * portmacrocommon.h already declares as PRIVILEGED_FUNCTIONs. */
     #define ulPortSetInterruptMaskInline()          ulSetInterruptMask()
     #define vPortClearInterruptMaskInline( state )  vClearInterruptMask( state )
 
-#endif /* configENABLE_MPU == 0 */
+#endif /* ( configENABLE_MPU == 0 ) || defined( MPU_WRAPPERS_INCLUDED_FROM_API_FILE ) */
 
 #define portSET_INTERRUPT_MASK()        ulPortSetInterruptMaskInline()
 #define portCLEAR_INTERRUPT_MASK(state) vPortClearInterruptMaskInline( state )
@@ -196,7 +200,7 @@ portFORCE_INLINE static void vPortClearInterruptMaskInline( uint32_t ulMask )
 #error "Invalid number of cores specified in config!"
 #endif
 
-#if ( configTICK_CORE < 0 || configTICK_CORE > configNUMBER_OF_CORES )
+#if ( configTICK_CORE < 0 || configTICK_CORE >= configNUMBER_OF_CORES )
 #error "Invalid tick core specified in config!"
 #endif
 /* FreeRTOS core id is always zero based, so always 0 if we're running on only one core */
@@ -234,17 +238,20 @@ extern volatile uint32_t ulCriticalNestings[ configNUMBER_OF_CORES ];
 
 #define portRTOS_SPINLOCK_COUNT    2
 
-/* Note this is a single method with uxAcquire parameter since we have
- * static vars, the method is always called with a compile time constant for
- * uxAcquire, and the compiler should do the right thing! */
+/* The owner and recursion record of the two kernel spin locks: one per image, defined in port.c.
+ * vPortRecursiveLock() is inline because every critical section takes and releases both locks; its
+ * record must not be, or every translation unit that expands the lock macros would keep one of
+ * its own. */
+extern volatile uint8_t ucOwnedByCore[ portMAX_CORE_COUNT ][ portRTOS_SPINLOCK_COUNT ];
+extern volatile uint8_t ucRecursionCountByLock[ portRTOS_SPINLOCK_COUNT ];
+
+/* Note this is a single method with uxAcquire parameter; it is always called with a compile
+ * time constant for uxAcquire, and the compiler should do the right thing! */
 static inline void vPortRecursiveLock( BaseType_t xCoreID,
                                        uint32_t ulLockNum,
                                        spin_lock_t * pxSpinLock,
                                        BaseType_t uxAcquire )
 {
-    static volatile uint8_t ucOwnedByCore[ portMAX_CORE_COUNT ][portRTOS_SPINLOCK_COUNT];
-    static volatile uint8_t ucRecursionCountByLock[ portRTOS_SPINLOCK_COUNT ];
-
     configASSERT( ulLockNum < portRTOS_SPINLOCK_COUNT );
 
     if( uxAcquire )
@@ -289,7 +296,7 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
 
 /*-----------------------------------------------------------*/
 
-/* Per-task cleanup hook, MPU port only.
+/* Per-task cleanup hook.
  *
  * prvDeleteTCB() (tasks.c) calls portCLEAN_UP_TCB() as its very first action -- upstream's own
  * comment there says it is "used by ports/demos that want to allocate and clean RAM statically".
@@ -297,23 +304,129 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
  * the idle task, long after the task stopped executing. Immediately afterwards the kernel frees the
  * TCB and, for tskSTATICALLY_ALLOCATED_STACK_ONLY, leaves the stack alone.
  *
- * The macro reads pvThreadLocalStoragePointers straight out of the TCB. It expands inside tasks.c,
- * where TCB_t is complete, and the FreeRTOS TLS array is the one per-task store that survives the
- * task's execution. Upstream's TriCore port reaches into the TCB the same way.
+ * The consumer's hook, vPortCleanUpTCB(), is handed four things, all read straight out of the TCB:
+ * the TCB itself, the task's creation serial, its FreeRTOS TLS array and whether it was created
+ * privileged. The macro expands inside
+ * tasks.c, where TCB_t is complete; upstream's TriCore port reaches into the TCB the same way. The
+ * TCB is the *internal* handle -- under wrappers v2 not the pool index the MPU_<API>() wrappers take,
+ * so it identifies the task but cannot be passed back into the task API. The serial
+ * (xMPU_SETTINGS::ulTaskSerial in portmacrocommon.h) is the identity that is never reissued, and the
+ * TLS array the one per-task store that survives the task's execution; it is NULL when
+ * configNUM_THREAD_LOCAL_STORAGE_POINTERS is 0. The privilege is portTASK_IS_PRIVILEGED_FLAG, which
+ * only task creation writes: what a consumer needs to tell a pointer an unprivileged task could have
+ * planted in its TLS array from one privileged code put there.
  *
- * Deliberately NOT defined in the non-MPU port: nothing there creates a restricted task, so the
- * hook would only cost a call per task deletion. See RP2350_ARM_NTZ_MPU/README.md. */
-#if ( ( configENABLE_MPU == 1 ) && defined( configNUM_THREAD_LOCAL_STORAGE_POINTERS ) && ( configNUM_THREAD_LOCAL_STORAGE_POINTERS > 0 ) )
+ * The hook runs last, after the port's own halves below, in whichever task deletes: the deleter, or
+ * the idle task for a task that deleted itself. It must not block.
+ *
+ * The non-MPU port calls the same hook, with a serial of 0 and every task privileged. See
+ * RP2350_ARM_NTZ_MPU/README.md. */
+/* The port's own half of the cleanup, which is not the consumer's hook and must run whether or not
+ * there is one: an unprivileged task owns a system call stack from the privileged heap (see
+ * xSYSTEM_CALL_STACK_INFO in portmacrocommon.h) and this is where it goes back. Taken as void * so
+ * that portmacro.h needs no kernel type; the macro expands in tasks.c, where TCB_t is complete. */
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+    /* No PRIVILEGED_FUNCTION here, for the reason given at vPortCleanUpTCB() below. */
+    void vPortFreeSystemCallStack( void * pxTCB );
+
+    #define portFREE_SYSTEM_CALL_STACK( pxTCB )    vPortFreeSystemCallStack( ( void * ) ( pxTCB ) )
+
+#else
+
+    #define portFREE_SYSTEM_CALL_STACK( pxTCB )    do {} while( 0 )
+
+#endif
+
+/* The pico_sync wait node of a task deleted while it waits sits on that task's stack -- inside an
+ * application system call, on its system call stack -- and a notify may be on its way to it.
+ * vPortSyncCleanUpTask() unlinks the node and waits for the notify, so it runs before either stack is
+ * freed -- and before the consumer hook, which may release the task stack itself. */
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) )
+
+    /* Takes the task's settings off the list a slot revocation walks (xMPU_SETTINGS in
+     * portmacrocommon.h) before the TCB that holds them is freed. No PRIVILEGED_FUNCTION here, for the
+     * reason given at vPortCleanUpTCB() below. */
+    void vPortUnlinkTaskSettings( void * pxTCB );
+
+    #define portUNLINK_TASK_SETTINGS( pxTCB )    vPortUnlinkTaskSettings( ( void * ) ( pxTCB ) )
+
+#else
+
+    #define portUNLINK_TASK_SETTINGS( pxTCB )    do {} while( 0 )
+
+#endif
+
+#if ( configSUPPORT_PICO_SYNC_INTEROP == 1 )
+
+    /* No PRIVILEGED_FUNCTION here, for the reason given at vPortCleanUpTCB() below. */
+    void vPortSyncCleanUpTask( void * pxTCB );
+
+    #define portSYNC_CLEAN_UP_TASK( pxTCB )    vPortSyncCleanUpTask( ( void * ) ( pxTCB ) )
+
+#else
+
+    #define portSYNC_CLEAN_UP_TASK( pxTCB )    do {} while( 0 )
+
+#endif
+
+#if ( defined( configNUM_THREAD_LOCAL_STORAGE_POINTERS ) && ( configNUM_THREAD_LOCAL_STORAGE_POINTERS > 0 ) )
+
+    #define portTCB_TLS_POINTERS( pxTCB )    ( ( void * const * ) ( pxTCB )->pvThreadLocalStoragePointers )
+
+#else
+
+    #define portTCB_TLS_POINTERS( pxTCB )    ( ( void * const * ) NULL )
+
+#endif
+
+#if ( configENABLE_MPU == 1 )
 
     /* No PRIVILEGED_FUNCTION here: portmacro.h is parsed from portable.h, before mpu_wrappers.h has
      * defined that macro. The definition in port.c carries the placement. */
-    void vPortCleanUpTCB( void * const * pvTlsPointers );
+    void vPortCleanUpTCB( void * pxTCB,
+                          uint32_t ulSerial,
+                          void * const * pvTlsPointers,
+                          BaseType_t xPrivileged );
 
-    #define portCLEAN_UP_TCB( pxTCB )    vPortCleanUpTCB( ( pxTCB )->pvThreadLocalStoragePointers )
+    #define portTCB_IS_PRIVILEGED( pxTCB ) \
+    ( ( ( ( pxTCB )->xMPUSettings.ulTaskFlags & portTASK_IS_PRIVILEGED_FLAG ) != 0UL ) ? pdTRUE : pdFALSE )
+
+    #define portCLEAN_UP_TCB( pxTCB )                                                                   \
+    do {                                                                                                \
+        portSYNC_CLEAN_UP_TASK( pxTCB );                                                                \
+        portUNLINK_TASK_SETTINGS( pxTCB );                                                              \
+        portFREE_SYSTEM_CALL_STACK( pxTCB );                                                            \
+        vPortCleanUpTCB( ( void * ) ( pxTCB ), ( pxTCB )->xMPUSettings.ulTaskSerial,                    \
+                         portTCB_TLS_POINTERS( pxTCB ), portTCB_IS_PRIVILEGED( pxTCB ) );               \
+    } while( 0 )
 
     /* Separate marker for consumers, because #ifdef portCLEAN_UP_TCB tells them nothing: FreeRTOS.h
      * defines it as a ( void ) no-op when no port did, so it is set in *every* build. */
     #define portCLEAN_UP_TCB_HOOK        1
+
+#endif
+
+/*-----------------------------------------------------------*/
+
+/* Invalid-SVC hook, MPU port only.
+ *
+ * vPortSVCHandler_C() calls it from its default: branch, i.e. for an SVC number that is neither a
+ * system call, nor the system call exit, nor one of the port's own SVCs -- a direct "svc #n" from
+ * code, or a corrupted return into the middle of an instruction stream. configASSERT() already sits
+ * in that branch, but it is empty in a release build, and the SVC then simply returns to its caller.
+ * The hook is the release-build report: the port's weak default does nothing, a consumer overrides it
+ * to halt or count. Runs in handler mode at the SVC's priority, with the SVC number and the stacked
+ * PC of the caller.
+ *
+ * Only for privileged code and handler mode. An unprivileged task's unknown number, and every system
+ * call vSystemCallEnter() or ulSystemCallExit() refuses, does not come here: the SVC returns into
+ * vPortRejectedSystemCall() and faults the task (portREJECTED_SYSTEM_CALL_UDF in portmacrocommon.h). */
+#if ( configENABLE_MPU == 1 )
+
+    /* No PRIVILEGED_FUNCTION here, for the reason given at vPortCleanUpTCB() above. */
+    void vApplicationInvalidSVCHook( uint8_t ucSVCNumber,
+                                     uint32_t ulPC );
 
 #endif
 

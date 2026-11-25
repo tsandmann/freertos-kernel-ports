@@ -78,25 +78,19 @@
             "    ldr r1, =0xe000ed98                          \n" /* r1 = 0xe000ed98 [Location of RNR]. */
             "    ldr r2, =0xe000ed9c                          \n" /* r2 = 0xe000ed9c [Location of RBAR]. */
             "                                                 \n"
-            /* Five per-task regions -- the stack region plus portNUM_CONFIGURABLE_REGIONS.
+            /* Four per-task regions in one burst -- the stack region (portSTACK_REGION) and the
+             * portNUM_CONFIGURABLE_REGIONS behind it, in the order the TCB holds them.
              *
-             * Two bursts, and the split is not free choice. MPU_RBAR_A1/A2/A3 do NOT address
-             * RNR+1..RNR+3: each selects the region given by MPU_RNR[7:2]:n, so the low two bits of
-             * RNR are *replaced* by the alias index. A four-register burst therefore only works from
-             * an RNR that is a multiple of four -- from RNR = 3 it writes regions 3, 1, 2, 3 and
-             * silently destroys two of the fixed regions prvSetupMPU() programmed.
+             * MPU_RBAR_A1/A2/A3 do NOT address RNR+1..RNR+3: each selects the region given by
+             * MPU_RNR[7:2]:n, so the low two bits of RNR are *replaced* by the alias index. A
+             * four-register burst therefore only works from an RNR that is a multiple of four --
+             * from RNR = 3 it would write regions 3, 1, 2, 3 and silently destroy fixed regions
+             * prvSetupMPU() programmed. That is why the stack region is 4 and the per-task block
+             * starts there.
              *
-             * MPU_RBAR itself uses the full RNR, so the stack region is programmed on its own and
-             * the four configurable ones as one aligned burst from RNR = 4.
-             *
-             * The 16-region path below is unaffected: it picks up at region 8, still a multiple of
-             * four, and the TCB pointer has advanced by the same five pairs these two bursts wrote. */
-            "    movs r3, #3                                  \n" /* r3 = 3 [portSTACK_REGION]. */
-            "    str r3, [r1]                                 \n" /* Program RNR = 3. */
-            "    ldmia r0!, {r4-r5}                           \n" /* Read the stack region's RBAR/RLAR from TCB. */
-            "    stmia r2, {r4-r5}                            \n" /* Write it through RBAR/RLAR -- no alias, full RNR. */
-            "                                                 \n"
-            "    movs r3, #4                                  \n" /* r3 = 4 [portFIRST_CONFIGURABLE_REGION]. */
+             * The 16-region path below picks up at regions 8 and 12, still multiples of four, and the
+             * TCB pointer has advanced by the four pairs this burst wrote. */
+            "    movs r3, #4                                  \n" /* r3 = 4 [portSTACK_REGION]. */
             "    str r3, [r1]                                 \n" /* Program RNR = 4 -- a multiple of 4, see above. */
             "    ldmia r0!, {r4-r11}                          \n" /* Read 4 sets of RBAR/RLAR registers from TCB. */
             "    stmia r2, {r4-r11}                           \n" /* Write 4 set of RBAR/RLAR registers using alias registers. */
@@ -112,6 +106,13 @@
                 "    stmia r2, {r4-r11}                           \n" /* Write 4 set of RBAR/RLAR registers using alias registers. */
             #endif /* configTOTAL_MPU_REGIONS == 16 */
             "                                                 \n"
+            #if ( configENABLE_UNPRIVILEGED_READ_ONLY_RAM == 1 )
+                /* The read-only RAM is writable now and only now, with the MPU off (item 4 of the
+                 * region list in portmacrocommon.h). Every register the hook may clobber is loaded
+                 * from the TCB below, lr included. The stack is as aligned as at the call from
+                 * vPortSVCHandler_C(): this function pushes nothing. */
+                "    bl vApplicationUnprivilegedReadOnlyRamHook   \n"
+            #endif /* configENABLE_UNPRIVILEGED_READ_ONLY_RAM */
             "   ldr r1, =0xe000ed94                           \n" /* r1 = 0xe000ed94 [Location of MPU_CTRL]. */
             "   ldr r2, [r1]                                  \n" /* Read the value of MPU_CTRL. */
             "   orr r2, #1                                    \n" /* r2 = r2 | 1 i.e. Set the bit 0 in r2. */
@@ -388,6 +389,32 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
                 "    ldr r0, [r2, r1, LSL #2]                     \n" /* r0 = pxCurrentTCBs[ get_core_num() ]. */
             #endif /* configNUMBER_OF_CORES == 1 */
             "                                                 \n"
+            /* The MPU of this core already holds the incoming task's regions when the generation it
+             * was last programmed with is the task's current one (xMPU_SETTINGS::ulRegionGeneration):
+             * the same task coming back -- a yield nobody was waiting for, a time slice with no peer
+             * ready -- with regions nobody changed in between. The context is still restored below;
+             * only the reprogramming is skipped, and with it the read-only RAM hook, whose RAM
+             * still describes this task.
+             *
+             * A generation rather than the outgoing TCB: vTaskAllocateMPURegions() gives a task's new
+             * regions a new generation, so they take effect at its very next pass through here,
+             * a yield to itself included; and a TCB address that comes back for a new task comes with
+             * a new generation too. A fault handler that flips a region's permissions in the hardware
+             * is undone by the next reprogramming only: the region may stay flipped across a
+             * yield-to-self, which such a handler has to tolerate anyway, since an interrupt returning
+             * to the same task does not reprogram either. */
+            "    ldr r2, [r0, #%c2]                           \n" /* r2 = incoming task's region generation. */
+            #if ( configNUMBER_OF_CORES == 1 )
+                "    ldr r3, =ulPortProgrammedRegionGeneration    \n" /* r3 = &ulPortProgrammedRegionGeneration[ 0 ]. */
+            #else /* configNUMBER_OF_CORES == 1 */
+                "    ldr r3, [r3]                                 \n" /* r3 = ulPortProgrammedRegionGeneration (third local word). */
+                "    add r3, r3, r1, lsl #2                       \n" /* r3 = &ulPortProgrammedRegionGeneration[ core ]. */
+            #endif /* configNUMBER_OF_CORES == 1 */
+            "    ldr r1, [r3]                                 \n" /* r1 = generation this core's MPU holds. */
+            "    cmp r1, r2                                   \n"
+            "    beq restore_context                          \n" /* Then the MPU is already programmed for it. */
+            "    str r2, [r3]                                 \n" /* Programmed below, so recorded here; only this core writes its entry. */
+            "                                                 \n"
             "    dmb                                          \n" /* Complete outstanding transfers before disabling MPU. */
             "    ldr r1, =0xe000ed94                          \n" /* r1 = 0xe000ed94 [Location of MPU_CTRL]. */
             "    ldr r2, [r1]                                 \n" /* Read the value of MPU_CTRL. */
@@ -403,25 +430,19 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "    ldr r1, =0xe000ed98                          \n" /* r1 = 0xe000ed98 [Location of RNR]. */
             "    ldr r2, =0xe000ed9c                          \n" /* r2 = 0xe000ed9c [Location of RBAR]. */
             "                                                 \n"
-            /* Five per-task regions -- the stack region plus portNUM_CONFIGURABLE_REGIONS.
+            /* Four per-task regions in one burst -- the stack region (portSTACK_REGION) and the
+             * portNUM_CONFIGURABLE_REGIONS behind it, in the order the TCB holds them.
              *
-             * Two bursts, and the split is not free choice. MPU_RBAR_A1/A2/A3 do NOT address
-             * RNR+1..RNR+3: each selects the region given by MPU_RNR[7:2]:n, so the low two bits of
-             * RNR are *replaced* by the alias index. A four-register burst therefore only works from
-             * an RNR that is a multiple of four -- from RNR = 3 it writes regions 3, 1, 2, 3 and
-             * silently destroys two of the fixed regions prvSetupMPU() programmed.
+             * MPU_RBAR_A1/A2/A3 do NOT address RNR+1..RNR+3: each selects the region given by
+             * MPU_RNR[7:2]:n, so the low two bits of RNR are *replaced* by the alias index. A
+             * four-register burst therefore only works from an RNR that is a multiple of four --
+             * from RNR = 3 it would write regions 3, 1, 2, 3 and silently destroy fixed regions
+             * prvSetupMPU() programmed. That is why the stack region is 4 and the per-task block
+             * starts there.
              *
-             * MPU_RBAR itself uses the full RNR, so the stack region is programmed on its own and
-             * the four configurable ones as one aligned burst from RNR = 4.
-             *
-             * The 16-region path below is unaffected: it picks up at region 8, still a multiple of
-             * four, and the TCB pointer has advanced by the same five pairs these two bursts wrote. */
-            "    movs r3, #3                                  \n" /* r3 = 3 [portSTACK_REGION]. */
-            "    str r3, [r1]                                 \n" /* Program RNR = 3. */
-            "    ldmia r0!, {r4-r5}                           \n" /* Read the stack region's RBAR/RLAR from TCB. */
-            "    stmia r2, {r4-r5}                            \n" /* Write it through RBAR/RLAR -- no alias, full RNR. */
-            "                                                 \n"
-            "    movs r3, #4                                  \n" /* r3 = 4 [portFIRST_CONFIGURABLE_REGION]. */
+             * The 16-region path below picks up at regions 8 and 12, still multiples of four, and the
+             * TCB pointer has advanced by the four pairs this burst wrote. */
+            "    movs r3, #4                                  \n" /* r3 = 4 [portSTACK_REGION]. */
             "    str r3, [r1]                                 \n" /* Program RNR = 4 -- a multiple of 4, see above. */
             "    ldmia r0!, {r4-r11}                          \n" /* Read 4 sets of RBAR/RLAR registers from TCB. */
             "    stmia r2, {r4-r11}                           \n" /* Write 4 set of RBAR/RLAR registers using alias registers. */
@@ -437,6 +458,14 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
                 "    stmia r2, {r4-r11}                           \n" /* Write 4 set of RBAR/RLAR registers using alias registers. */
             #endif /* configTOTAL_MPU_REGIONS == 16 */
             "                                                 \n"
+            #if ( configENABLE_UNPRIVILEGED_READ_ONLY_RAM == 1 )
+                /* The read-only RAM is writable now and only now, with the MPU off (item 4 of the
+                 * region list in portmacrocommon.h). Not reached when the same task comes back --
+                 * its RAM is still what the hook wrote for it. Every register the hook may clobber
+                 * is loaded from the TCB below, lr included, and MSP is as aligned as for the call
+                 * to vTaskSwitchContext() above. */
+                "    bl vApplicationUnprivilegedReadOnlyRamHook   \n"
+            #endif /* configENABLE_UNPRIVILEGED_READ_ONLY_RAM */
             "   ldr r1, =0xe000ed94                           \n" /* r1 = 0xe000ed94 [Location of MPU_CTRL]. */
             "   ldr r2, [r1]                                  \n" /* Read the value of MPU_CTRL. */
             "   orr r2, #1                                    \n" /* r2 = r2 | 1 i.e. Set the bit 0 in r2. */
@@ -495,8 +524,9 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
                 "ulAsmLocalsMpuPendSV:                            \n"
                 "    .word %c1                                    \n" /* SIO (CPUID is at offset 0). */
                 "    .word pxCurrentTCBs                          \n"
+                "    .word ulPortProgrammedRegionGeneration       \n"
             #endif /* configNUMBER_OF_CORES != 1 */
-            ::"i" ( configMAX_SYSCALL_INTERRUPT_PRIORITY ), "i" ( portSIO_BASE )
+            ::"i" ( configMAX_SYSCALL_INTERRUPT_PRIORITY ), "i" ( portSIO_BASE ), "i" ( portMPU_SETTINGS_REGION_GENERATION_OFFSET )
         );
     }
 
@@ -599,7 +629,7 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             ".syntax unified                \n"
             ".extern vPortSVCHandler_C      \n"
             ".extern vSystemCallEnter       \n"
-            ".extern vSystemCallExit        \n"
+            ".extern ulSystemCallExit       \n"
             "                               \n"
             "tst lr, #4                     \n"
             "ite eq                         \n"
@@ -612,22 +642,25 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "blt syscall_enter              \n"
             "cmp r2, %1                     \n"
             "beq syscall_exit               \n"
+            "mov r1, lr                     \n" /* RP2350 fork: EXC_RETURN as the second argument. */
             "b vPortSVCHandler_C            \n"
             "                               \n"
             "syscall_enter:                 \n"
+            "    mov r3, r1                 \n" /* RP2350 fork: the PC the number was read through. */
             "    mov r1, lr                 \n"
             "    b vSystemCallEnter         \n"
             "                               \n"
             "syscall_exit:                  \n"
             "    mov r1, lr                 \n"
-            "    b vSystemCallExit          \n"
+            "    bl ulSystemCallExit        \n" /* RP2350 fork: returns the EXC_RETURN to use, */
+            "    bx r0                      \n" /* which may differ from lr -- see ulSystemCallExit(). */
             "                               \n"
             : /* No outputs. */
             /* The bound is portLAST_APP_SYSTEM_CALL + 1, so that the application 
              * system call window right above the kernel's own numbers reaches 
              * vSystemCallEnter() too. See portmacrocommon.h. */
             : "i" ( portLAST_APP_SYSTEM_CALL + 1 ), "i" ( portSVC_SYSTEM_CALL_EXIT )
-            : "r0", "r1", "r2", "memory"
+            : "r0", "r1", "r2", "r3", "memory"
         );
     }
 
@@ -643,8 +676,9 @@ void vClearInterruptMask( __attribute__( ( unused ) ) uint32_t ulMask ) /* __att
             "   ite eq                                          \n"
             "   mrseq r0, msp                                   \n"
             "   mrsne r0, psp                                   \n"
-            "   ldr r1, =vPortSVCHandler_C                      \n"
-            "   bx r1                                           \n"
+            "   ldr r2, =vPortSVCHandler_C                      \n"
+            "   mov r1, lr                                      \n" /* RP2350 fork: EXC_RETURN as the second argument. */
+            "   bx r2                                           \n"
             "   .ltorg                                          \n" /* make sure the pool is placed here, so ldr doesn't generate a too long jump */
         );
     }

@@ -20,19 +20,45 @@ What differs from the sibling port:
  * `portmacro.h`: the inlined `ulPortSetInterruptMaskInline()` / `vPortClearInterruptMaskInline()`
    are kept only for `configENABLE_MPU == 0`; the MPU build uses the out-of-line
    `ulSetInterruptMask()` / `vClearInterruptMask()` from `portasm.c`, which live in the
-   `privileged_functions` section.
+   `privileged_functions` section. Inlining them into the kernel's own sources only was measured:
+   no gain, and the extra privileged flash breaks the hot path's XIP cache arrangement.
+ * `portasm.c`: `PendSV_Handler()` skips the MPU reprogramming when `vTaskSwitchContext()` hands
+   back the task that was just switched out -- the MPU still holds its regions.
+ * `portmacrocommon.h` / `port.c` / `portasm.c`: **the region layout**. Fixed regions 0-3
+   (`prvSetupMPU()`): syscall plus unprivileged flash, the Non-secure SIO mirror, privileged SRAM,
+   and the read-only RAM below; then the task's stack as region 4 and three configurable regions
+   5-7. The stack region sits at a multiple of four so that it and the configurable regions are one
+   block in the TCB and one `MPU_RBAR_A1..A3` alias burst in both restore paths -- the alias index
+   replaces the low two bits of `MPU_RNR`, so a burst from any other RNR overwrites fixed regions.
+ * `portmacrocommon.h` / `port.c` / `portasm.c`: **read-only RAM for every task**, opt-in through
+   `configENABLE_UNPRIVILEGED_READ_ONLY_RAM`. Fixed region 3 covers
+   `__unprivileged_ro_ram_start__ .. __unprivileged_ro_ram_end__` (the last byte; an empty run
+   leaves it disabled) read only for both privilege levels, for state that unprivileged code reads
+   and that no task may write. Armv8-M has no "privileged write, unprivileged read" encoding, so the
+   RAM is written only with the MPU off: both restore paths call the consumer's
+   `vApplicationUnprivilegedReadOnlyRamHook()` after programming the incoming task's regions and
+   before enabling the MPU -- at the first task on each core and on every switch to a different task.
+   Handler mode, interrupts enabled, no access to the MPU; it has to stay a handful of stores.
+ * `port.c` / `portmacro.h`: `vApplicationInvalidSVCHook()` -- called from the `default:` branch of
+   `vPortSVCHandler_C()` with the SVC number and the caller's PC. The weak default in `port.c` does
+   nothing; a consumer overrides it to make a stray SVC loud in a release build, where
+   `configASSERT()` is empty.
+ * `portmacro.h`: no `portSTACK_LIMIT_PADDING`. The DCP words live in the TCB (above), and
+   `stack_macros.h` compiles the kernel's stack check out for every MPU port.
  * `portmacro.h`: `portSIO_BASE` -- the base address `portasm.c` reads the CPUID from. Defaults to
    the secure `SIO_BASE`; a Non-secure build would point it at `SIO_NONSEC_BASE`.
- * `portmacro.h` / `port.c`: `portCLEAN_UP_TCB()` -- **not** defined in the non-MPU port. It routes
-   `prvDeleteTCB()`'s first action to `vPortCleanUpTCB( pxTCB->pvThreadLocalStoragePointers )`, the
-   one moment at which a task is provably gone (for a self-deleted task it runs in the idle task).
-   `xTaskCreateRestricted()` -- the only entry point taking a `MemoryRegion_t` table, hence the only
-   way to an unprivileged task -- does not allocate the stack and the kernel never frees it, so
-   without this hook every such thread would have to be handed storage that outlives it. pico-gthr
-   overrides the weak default in `port.c` and releases the stack it allocated. `port.c` also carries
-   the marker `portCLEAN_UP_TCB_HOOK`, because `#ifdef portCLEAN_UP_TCB` discriminates nothing:
-   `FreeRTOS.h` defines that macro as a no-op in every build where no port did. Full rationale in
-   `pico-frtos/docs/mpu-port.md`.
+ * `portmacro.h` / `port.c`: `portCLEAN_UP_TCB()` -- `prvDeleteTCB()`'s first action, the one
+   moment at which a task is provably gone (for a self-deleted task it runs in the idle task). It
+   runs the pico_sync cleanup (`vPortSyncCleanUpTask()`), the port's own halves (settings unlink,
+   system call stack), and last the consumer hook
+   `vPortCleanUpTCB( pxTCB, pxTCB->xMPUSettings.ulTaskSerial, pxTCB->pvThreadLocalStoragePointers, xPrivileged )`
+   -- the TLS argument is NULL without TLS slots, `xPrivileged` is `portTASK_IS_PRIVILEGED_FLAG`,
+   which only task creation writes. The TCB is the internal handle, not the pool index the wrappers
+   take; the serial is the identity that is never reissued. The non-MPU port calls the same hook with
+   a serial of 0 and `pdTRUE`. The weak default in `port.c` does nothing; a consumer overrides it to
+   release what it holds on behalf of a dying task. `portmacro.h` also carries the marker
+   `portCLEAN_UP_TCB_HOOK`, because `#ifdef portCLEAN_UP_TCB` discriminates nothing: `FreeRTOS.h`
+   defines that macro as a no-op in every build where no port did.
  * `port.c`: `vPortStoreTaskMPUSettings()` skips a task's own stack region when one of the task's
    configurable regions already covers the stack with read/write access
    (`prvStackIsCoveredByTaskRegion()`). Upstream knows only one such case -- a stack inside the
@@ -75,7 +101,7 @@ What differs from the sibling port:
    deliberately not reported -- it describes the *parent's* stack.
  * `port.c`: `xPortIsAuthorizedToAccessBuffer()` also grants **read-only access to the unprivileged
    flash**. Upstream walks the calling task's own `xRegionsSettings[]` and nothing else, so it never
-   sees the four regions `prvSetupMPU()` programs globally -- one of which is read-only *for both
+   sees the regions `prvSetupMPU()` programs globally -- one of which is read-only *for both
    privilege levels* and covers `.rodata`. Refusing a pointer into it is a false negative: the
    caller can copy the same bytes into its own buffer and pass that, so the check buys a copy rather
    than isolation, and whether a `const` argument arrives as the caller's pointer or as a copy can
@@ -132,7 +158,8 @@ What differs from the sibling port:
 
 The linker script needs to export `__privileged_functions_start__/_end__`,
 `__syscalls_flash_start__/_end__`, `__unprivileged_flash_start__/_end__` and
-`__privileged_sram_start__/_end__`; `pico-framework/linker/mpu/` in pico-frtos provides them as
+`__privileged_sram_start__/_end__`, with `configENABLE_UNPRIVILEGED_READ_ONLY_RAM` also
+`__unprivileged_ro_ram_start__/_end__`; `pico-framework/linker/mpu/` in pico-frtos provides them as
 pico-sdk linker-script overrides. See `pico-frtos/docs/mpu-port.md`.
 
 Everything below applies to both ports.
@@ -181,13 +208,18 @@ two privilege levels:
 #define configUSE_MPU_WRAPPERS_V1               0
 #define configENABLE_TRUSTZONE                  0
 #define configRUN_FREERTOS_SECURE_ONLY          1
-/* Cortex-M33: 8 regions, 4 of them taken by prvSetupMPU(), 4 configurable per task. */
+/* Cortex-M33: 8 regions, 4 of them fixed by prvSetupMPU(), 1 for the task's stack, 3 configurable per task. */
 #define configTOTAL_MPU_REGIONS                 8
 #define configSYSTEM_CALL_STACK_SIZE            128
 #define configPROTECTED_KERNEL_OBJECT_POOL_SIZE 64
 ```
 
 (The sibling non-MPU port requires `configENABLE_MPU 0` instead.)
+
+`configSYSTEM_CALL_STACK_SIZE` is the default only. An unprivileged task's system call stack is
+allocated when it is created, with the size its creator set through
+`ulPortSetChildSystemCallStackWords()` (`portmacrocommon.h`), 0 meaning the default; a privileged task
+has none.
 
 You can set the following to enable save/restore of FPU state (you should set this is you are using floating point operations)
 
@@ -225,12 +257,29 @@ Some additional `config` options are defined [here](include/rp2040_config.h) whi
   stale-by-one-period command is taken for one that expired while queued, and the callback runs
   immediately instead of after the period. This port drops the brief unmask upstream has after the
   `wfi` for exactly that reason
-- The `pico_sync` interop parks waiting tasks on a direct task notification, using one wait
-  list per spin lock. The index is `configPICO_SYNC_NOTIFY_INDEX` (see
+- The `pico_sync` interop parks waiting tasks on a direct task notification, using
+  `configPICO_SYNC_WAIT_LISTS_PER_LOCK` wait lists per spin lock (default 4), one of which a
+  hash of the primitive's address selects. The index is `configPICO_SYNC_NOTIFY_INDEX` (see
   [include/rp2040_config.h](include/rp2040_config.h)); it defaults to the last entry of the
   notification array and must not be used for anything else on a task that can block in an
   SDK synchronisation primitive — which in practice means any task, as `malloc` and stdio
   can reach one. Size `configTASK_NOTIFICATION_ARRAY_ENTRIES` accordingly
+- With `configPICO_ADDRESS_WAIT_NOTIFY_INDEX` defined (wrappers v2 and the access control list
+  required), the port provides an address wait: `vPortAddressWaitPrepare()`,
+  `xPortAddressWaitBlock()` and `uxPortAddressWake()` (`portmacrocommon.h`). A task records the
+  address it waits on in its own `xMPU_SETTINGS`, compares the value itself and sleeps on a direct
+  task notification at that index; a wake walks the list of every task's settings. No waiter list
+  and no node on any stack, so it serves privileged and unprivileged waiters alike, and the address
+  is never dereferenced. The index is reserved on every task like the `pico_sync` one and must
+  differ from it; set the `pico_sync` index explicitly then, since its default is the last entry. A
+  settle delete (`MPU_xPortTaskDeleteSettled()`) ends an address wait of its target, and a wake
+  skips a task already claimed for deletion. A prepare may name a `PortAddressWaitCounter_t`: the
+  port counts the task in until it leaves the waiter list again -- after its block, at its next
+  prepare, or when it is deleted -- and copies the count to a mirror for readers that may not read the
+  counter itself, so a caller can skip a wake when nobody waits
+- `xPortIsAuthorizedToAccessBuffer()` refuses a buffer of length 0 for an unprivileged task
+  (`ulBufferLength - 1` wraps). Upstream behaviour; a system call that allows an empty transfer has
+  to skip the check for it
 - There is no TrustZone version
 - `configUSE_MPU_WRAPPERS_V1 1` is untested here; the fork was written for the v2 wrappers
 - Only `configTOTAL_MPU_REGIONS 8` is exercised. The 16-region path in `portasm.c` is upstream code

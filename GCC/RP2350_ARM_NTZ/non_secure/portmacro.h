@@ -176,7 +176,7 @@ portFORCE_INLINE static void vPortClearInterruptMaskInline( uint32_t ulMask )
 #error "Invalid number of cores specified in config!"
 #endif
 
-#if ( configTICK_CORE < 0 || configTICK_CORE > configNUMBER_OF_CORES )
+#if ( configTICK_CORE < 0 || configTICK_CORE >= configNUMBER_OF_CORES )
 #error "Invalid tick core specified in config!"
 #endif
 /* FreeRTOS core id is always zero based, so always 0 if we're running on only one core */
@@ -214,17 +214,20 @@ extern volatile uint32_t ulCriticalNestings[ configNUMBER_OF_CORES ];
 
 #define portRTOS_SPINLOCK_COUNT    2
 
-/* Note this is a single method with uxAcquire parameter since we have
- * static vars, the method is always called with a compile time constant for
- * uxAcquire, and the compiler should do the right thing! */
+/* The owner and recursion record of the two kernel spin locks: one per image, defined in port.c.
+ * vPortRecursiveLock() is inline because every critical section takes and releases both locks; its
+ * record must not be, or every translation unit that expands the lock macros would keep one of
+ * its own. */
+extern volatile uint8_t ucOwnedByCore[ portMAX_CORE_COUNT ][ portRTOS_SPINLOCK_COUNT ];
+extern volatile uint8_t ucRecursionCountByLock[ portRTOS_SPINLOCK_COUNT ];
+
+/* Note this is a single method with uxAcquire parameter; it is always called with a compile
+ * time constant for uxAcquire, and the compiler should do the right thing! */
 static inline void vPortRecursiveLock( BaseType_t xCoreID,
                                        uint32_t ulLockNum,
                                        spin_lock_t * pxSpinLock,
                                        BaseType_t uxAcquire )
 {
-    static volatile uint8_t ucOwnedByCore[ portMAX_CORE_COUNT ][portRTOS_SPINLOCK_COUNT];
-    static volatile uint8_t ucRecursionCountByLock[ portRTOS_SPINLOCK_COUNT ];
-
     configASSERT( ulLockNum < portRTOS_SPINLOCK_COUNT );
 
     if( uxAcquire )
@@ -266,6 +269,76 @@ static inline void vPortRecursiveLock( BaseType_t xCoreID,
     #define portGET_TASK_LOCK( xCoreID )        vPortRecursiveLock( ( xCoreID ), 1, spin_lock_instance( configSMP_SPINLOCK_1 ), pdTRUE )
     #define portRELEASE_TASK_LOCK( xCoreID )    vPortRecursiveLock( ( xCoreID ), 1, spin_lock_instance( configSMP_SPINLOCK_1 ), pdFALSE )
 #endif /* configNUMBER_OF_CORES == 1 */
+
+/*-----------------------------------------------------------*/
+
+/* Per-task cleanup: prvDeleteTCB() (tasks.c) calls portCLEAN_UP_TCB() as its first action, before it
+ * frees the stack and the TCB. A task deleted while it waits in an SDK pico_sync primitive still has
+ * its wait node linked -- on the stack about to be freed -- and may have a notify on its way to it;
+ * vPortSyncCleanUpTask() in port.c unlinks the node and waits for the notify. Taken as void * so that
+ * portmacro.h needs no kernel type. */
+#if ( configSUPPORT_PICO_SYNC_INTEROP == 1 )
+
+    void vPortSyncCleanUpTask( void * pxTCB );
+
+    #define portSYNC_CLEAN_UP_TASK( pxTCB )    vPortSyncCleanUpTask( ( void * ) ( pxTCB ) )
+
+#else
+
+    #define portSYNC_CLEAN_UP_TASK( pxTCB )    do {} while( 0 )
+
+#endif
+
+/* The consumer's per-task cleanup hook, called last, in whichever task deletes: the deleter, or the
+ * idle task for a task that deleted itself. It is the one point at which a task is provably gone. It
+ * is handed the TCB (the task's handle, about to be freed), a serial of 0 -- this port has no task
+ * serial, the MPU variant passes its creation serial in the same place -- the task's FreeRTOS TLS
+ * array, NULL when configNUM_THREAD_LOCAL_STORAGE_POINTERS is 0, and pdTRUE for the privilege, since
+ * every task of this port runs privileged. The macro reads both out of the
+ * TCB; it expands inside tasks.c, where TCB_t is complete. The hook must not block. The weak default
+ * in port.c does nothing. */
+#if ( defined( configNUM_THREAD_LOCAL_STORAGE_POINTERS ) && ( configNUM_THREAD_LOCAL_STORAGE_POINTERS > 0 ) )
+
+    #define portTCB_TLS_POINTERS( pxTCB )    ( ( void * const * ) ( pxTCB )->pvThreadLocalStoragePointers )
+
+#else
+
+    #define portTCB_TLS_POINTERS( pxTCB )    ( ( void * const * ) NULL )
+
+#endif
+
+void vPortCleanUpTCB( void * pxTCB,
+                      uint32_t ulSerial,
+                      void * const * pvTlsPointers,
+                      BaseType_t xPrivileged );
+
+#define portCLEAN_UP_TCB( pxTCB )                                                            \
+    do {                                                                                     \
+        portSYNC_CLEAN_UP_TASK( pxTCB );                                                     \
+        vPortCleanUpTCB( ( void * ) ( pxTCB ), 0UL, portTCB_TLS_POINTERS( pxTCB ), pdTRUE ); \
+    } while( 0 )
+
+/* Separate marker for consumers, because #ifdef portCLEAN_UP_TCB tells them nothing: FreeRTOS.h
+ * defines it as a ( void ) no-op when no port did, so it is set in *every* build. */
+#define portCLEAN_UP_TCB_HOOK    1
+
+/* Task lineage: every task records the creation serial of the task that created it, as the MPU
+ * variant does in vPortStoreTaskMPUSettings(). The serial is the kernel's own uxTCBNumber -- one
+ * counter, bumped for every task created and never handed out twice until it wraps -- and the
+ * creator's is kept in uxTaskNumber, which nothing in the kernel reads (vTaskSetTaskNumber() would
+ * overwrite it). prvAddNewTaskToReadyList() expands this in its critical section, after the counter
+ * is set and while the creator is still the running task on this core; before the scheduler runs
+ * there is no creator and the field stays 0. Both fields exist only with configUSE_TRACE_FACILITY;
+ * without it there is no lineage, and portTASK_LINEAGE stays undefined so a consumer can tell. */
+#if defined( configUSE_TRACE_FACILITY ) && ( configUSE_TRACE_FACILITY == 1 )
+
+    #define portSETUP_TCB( pxTCB )                                                                     \
+    ( ( pxTCB )->uxTaskNumber = ( xSchedulerRunning != pdFALSE ) ?                                     \
+                                ( ( const TCB_t * ) xTaskGetCurrentTaskHandle() )->uxTCBNumber : 0U )
+
+    #define portTASK_LINEAGE    1
+
+#endif
 
 /* *INDENT-OFF* */
 #ifdef __cplusplus

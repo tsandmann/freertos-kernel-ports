@@ -143,6 +143,15 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
     #define configTOTAL_MPU_REGIONS    ( 8UL )
 #endif
 
+/* 1: fixed region portUNPRIVILEGED_READ_ONLY_RAM_REGION covers the RAM between
+ * __unprivileged_ro_ram_start__ and __unprivileged_ro_ram_end__ (the last byte), read only for
+ * both privilege levels while the MPU is on. The consumer then defines
+ * vApplicationUnprivilegedReadOnlyRamHook(), the one place that RAM is written -- see item 4 of
+ * the region list below. 0: the region stays disabled. */
+#ifndef configENABLE_UNPRIVILEGED_READ_ONLY_RAM
+    #define configENABLE_UNPRIVILEGED_READ_ONLY_RAM    0
+#endif
+
 /* MPU regions.
  *
  * 1. Upstream describes the syscalls flash and the unprivileged flash with two regions although
@@ -172,12 +181,26 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  *    privileged flash. What is given up is the read-only half, i.e. privileged code may now write
  *    to privileged flash; on XIP flash a store cannot program anything, so what is lost is a
  *    diagnostic (a clean MemManage naming the address), not a protection.
+ *
+ * 4. Read-only RAM for every task (configENABLE_UNPRIVILEGED_READ_ONLY_RAM): state that
+ *    unprivileged code has to read and no task may write -- one task forging it would steer
+ *    another. ARMv8-M has no "privileged write, unprivileged read" encoding, so the region is read
+ *    only for both levels and the RAM is written only while the MPU is off: both restore paths
+ *    call vApplicationUnprivilegedReadOnlyRamHook() between programming the incoming task's
+ *    regions and enabling the MPU again, i.e. on every switch to a different task and at the first
+ *    task on each core. The hook runs in handler mode with interrupts enabled and the MPU off,
+ *    and has to stay short: every interrupt it lets in runs unprotected.
+ *
+ * The stack region sits at 4 so that it and the configurable regions form one block of four at an
+ * RNR that is a multiple of four, which the restore paths program in a single alias burst (see the
+ * comment there).
  */
 #define portUNPRIVILEGED_FLASH_REGION                 ( 0UL ) /* syscalls flash included, see above */
 #define portUNPRIVILEGED_SIO_NONSEC_REGION            ( 1UL )
 #define portPRIVILEGED_RAM_REGION                     ( 2UL )
-#define portSTACK_REGION                              ( 3UL )
-#define portFIRST_CONFIGURABLE_REGION                 ( 4UL )
+#define portUNPRIVILEGED_READ_ONLY_RAM_REGION         ( 3UL )
+#define portSTACK_REGION                              ( 4UL )
+#define portFIRST_CONFIGURABLE_REGION                 ( 5UL )
 #define portLAST_CONFIGURABLE_REGION                  ( configTOTAL_MPU_REGIONS - 1UL )
 #define portNUM_CONFIGURABLE_REGIONS                  ( ( portLAST_CONFIGURABLE_REGION - portFIRST_CONFIGURABLE_REGION ) + 1 )
 #define portTOTAL_NUM_REGIONS                         ( portNUM_CONFIGURABLE_REGIONS + 1 )       /* Plus one to make space for the stack region. */
@@ -236,13 +259,44 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  */
         typedef struct SYSTEM_CALL_STACK_INFO
         {
-            uint32_t ulSystemCallStackBuffer[ configSYSTEM_CALL_STACK_SIZE ];
+            /* RP2350 fork: the run itself, not an array inline in the TCB.
+             *
+             * Upstream gives every task configSYSTEM_CALL_STACK_SIZE words whether it can raise a
+             * system call or not -- and a privileged task never can: every wrapper, the kernel's and
+             * this port's application ones alike, reads CONTROL.nPRIV and branches straight to the
+             * implementation for a privileged caller. The SVC path, and with it this stack, exists
+             * for unprivileged tasks only. On the framework's task set that was 768 bytes of
+             * privileged heap for each of a dozen privileged tasks, about 9 KB, held for the whole
+             * run and never touched.
+             *
+             * So it is allocated in vPortStoreTaskMPUSettings() for an unprivileged task and left
+             * NULL for a privileged one, and released through portCLEAN_UP_TCB(). NULL is therefore
+             * a state the code has to carry: vSystemCallEnter() refuses a system call without a
+             * stack rather than writing through the null pointer. */
+            uint32_t * pulSystemCallStackBuffer; /**< the run, or NULL for a privileged task */
+            uint32_t ulSystemCallStackWords;     /**< its length in words, 0 for a privileged task; the creator's
+                                                  *   choice, see ulPortSetChildSystemCallStackWords() */
             uint32_t * pulSystemCallStack;
             uint32_t * pulSystemCallStackLimit;
             uint32_t * pulTaskStack;
             uint32_t ulLinkRegisterAtSystemCallEntry;
             uint32_t ulStackLimitRegisterAtSystemCallEntry;
+
+            /* RP2350 fork: the run's high-water mark, taken where the run is released. The run is
+             * painted with portSYSTEM_CALL_STACK_FILL_WORD when it is allocated, and
+             * vPortFreeSystemCallStack() counts the words that still hold the pattern -- the ones
+             * the task never reached -- into this field just before it frees the run. It is the
+             * one figure about the run that outlives it: portCLEAN_UP_TCB() calls the consumer's
+             * vPortCleanUpTCB() after the release, and the TCB holding this field is still there
+             * at that point. UINT32_MAX while the run exists and for a task that never had one. */
+            uint32_t ulSystemCallStackUnusedWordsAtFree;
         } xSYSTEM_CALL_STACK_INFO;
+
+/* The word a fresh system call stack is filled with, so that the words a task never reached can be
+ * counted: by vPortFreeSystemCallStack() when the run is released, and by anyone measuring a live
+ * task (pico_frtos_syscall_stack_unused_words() in pico-utils). The kernel's own stack fill byte
+ * repeated, so a memory dump reads the same way for both stacks. */
+        #define portSYSTEM_CALL_STACK_FILL_WORD    ( 0xa5a5a5a5UL )
 
     #endif /* configUSE_MPU_WRAPPERS_V1 == 0 */
 
@@ -314,24 +368,77 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
 /* Flags used for xMPU_SETTINGS.ulTaskFlags member. */
     #define portSTACK_FRAME_HAS_PADDING_FLAG    ( 1UL << 0UL )
     #define portTASK_IS_PRIVILEGED_FLAG         ( 1UL << 1UL )
+/* RP2350 fork: set from entry to exit of an application system call (portFIRST_APP_SYSTEM_CALL and
+ * up), clear during a kernel one. What xPortIsAuthorizedToAccessBufferFromWrapper() and, with the
+ * access control list on, xPortIsAuthorizedToAccessKernelObject() decide by. */
+    #define portTASK_IN_APP_SYSTEM_CALL_FLAG    ( 1UL << 2UL )
+/* RP2350 fork: the current system call was entered with an extended (FPU) exception frame. Recorded
+ * by vSystemCallEnter(), so that ulSystemCallExit() copies back the frame the call was entered with
+ * rather than the one the exit SVC stacked -- see there. */
+    #define portSYSTEM_CALL_EXTENDED_FRAME_FLAG    ( 1UL << 3UL )
+/* RP2350 fork: the task waits at a point that handles an aborted wait, between
+ * xPortTaskEnterAbortableWait() and vPortTaskLeaveAbortableWait(). Only then does a deleter end its
+ * wait with xTaskAbortDelay(); see MPU_xPortTaskDeleteSettled() in mpu_wrappers_v2_smp.c. Written by
+ * the task alone, in thread mode -- the deleter only reads it. */
+    #define portTASK_WAIT_ABORTABLE_FLAG           ( 1UL << 4UL )
+
+/* RP2350 fork: values of xMPU_SETTINGS.ulDeletePending. PENDING: a deleter has asked for the task
+ * while it was inside an application system call; vSystemCallEnter() parks it instead of entering
+ * the next one, ulSystemCallExit() parks it instead of returning from the current one, and the parked
+ * task deletes itself. CLAIMED: one caller has taken the task's kernel object pool slot and deletes
+ * it; nobody else may. See MPU_xPortTaskDeleteSettled() in mpu_wrappers_v2_smp.c. */
+    #define portTASK_DELETE_PENDING             ( 1UL )
+    #define portTASK_DELETE_CLAIMED             ( 2UL )
+
+/* RP2350 fork: what MPU_xPortTaskDeleteSettled() returns, beside pdPASS and pdFAIL, for a task that
+ * is still inside its application system call and deletes itself when that call ends. */
+    #define portTASK_DELETE_DEFERRED            ( 2 )
 
 /* Size of an Access Control List (ACL) entry in bits. */
     #define portACL_ENTRY_SIZE_BITS             ( 32U )
 
 /* The RP2350 fork additionally preserves the DCP (double coprocessor) accumulator across a context
  * switch -- PXMD/PYMD/REFD, six words, stored between the task's r4-r11 and the hardware-saved
- * frame. The sibling non-MPU port keeps them on the task stack (portSTACK_LIMIT_PADDING); here the
- * context lives in the TCB, so the room has to be added to MAX_CONTEXT_SIZE instead. */
+ * frame. The sibling non-MPU port keeps them on the task stack and widens the kernel's stack check
+ * by them (portSTACK_LIMIT_PADDING); here the context lives in the TCB, so the room is added to
+ * MAX_CONTEXT_SIZE instead. There is no portSTACK_LIMIT_PADDING in this port: the task stack holds
+ * no DCP words, and stack_macros.h compiles the check out for every MPU port anyway -- PSPLIM and the
+ * stack region are what catch an overflow here. */
     #if portUSE_DCP_SAVE_RESTORE
         #define portDCP_CONTEXT_SIZE    6
     #else
         #define portDCP_CONTEXT_SIZE    0
     #endif
 
+    #if ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) && defined( configPICO_ADDRESS_WAIT_NOTIFY_INDEX )
+
+/* A count of address waiters, kept by the port: incremented by the prepare that names it, decremented
+ * wherever the port takes that waiter off its list again -- at the end of the block, at the task's
+ * next prepare, and when the task is deleted. ulCount is the authority and has to lie in memory only
+ * privileged code can write; after every change the port copies it to *pulMirror (unless NULL), for
+ * readers that may not read the authority. What a counter stands for -- one address, a group of
+ * them -- is the caller's choice; the port only counts. Never decremented below 0. */
+        typedef struct PortAddressWaitCounter
+        {
+            uint32_t ulCount;
+            volatile uint32_t * pulMirror;
+        } PortAddressWaitCounter_t;
+
+    #endif
+
     typedef struct MPU_SETTINGS
     {
         uint32_t ulMAIR0;                                              /**< MAIR0 for the task containing attributes for all the 4 per task regions. */
         MPURegionSettings_t xRegionsSettings[ portTOTAL_NUM_REGIONS ]; /**< Settings for the per task regions. */
+
+/* RP2350 fork: which encoding of the regions above this is. vPortStoreTaskMPUSettings() gives every
+ * store a new number from one counter that only counts up, both at creation and when
+ * vTaskAllocateMPURegions() changes the regions later; a restore path programs the MPU only when the
+ * number differs from the one it last programmed on that core (ulPortProgrammedRegionGeneration[] in
+ * port.c). A number rather than a TCB comparison, because a TCB address comes back for the next task
+ * and a task's own address does not change when its regions do. Read by PendSV_Handler() at the
+ * offset portMPU_SETTINGS_REGION_GENERATION_OFFSET. */
+        uint32_t ulRegionGeneration;
         uint32_t ulContext[ MAX_CONTEXT_SIZE + portDCP_CONTEXT_SIZE ];
         uint32_t ulTaskFlags;
 
@@ -342,18 +449,72 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * test built on it would hand that task the right to delete the child. Serials come from a counter
  * that only ever counts up, so a dead creator's number is never issued again and the test simply
  * stops matching. Both are set once, in vPortStoreTaskMPUSettings()'s creation call, and no API
- * writes them afterwards; xMPU_SETTINGS lives in the TCB, which is privileged memory. Zero means
- * "none": the parent of a task created before the scheduler ran. */
+ * writes them afterwards.
+ *
+ * That leaves where they live, which is not this port's to guarantee: xMPU_SETTINGS sits in the TCB,
+ * and a TCB is privileged memory only if the integration puts it there. A statically created task's
+ * TCB is wherever the application declared it, and a dynamically created one is whatever
+ * pvPortMalloc() returned -- from an ordinary heap that is memory every unprivileged task may write,
+ * and the ownership test built on these two words is then worth nothing.
+ *
+ * Zero means "none": the parent of a task created before the scheduler ran. */
         uint32_t ulTaskSerial;
         uint32_t ulParentSerial;
 
         #if ( configUSE_MPU_WRAPPERS_V1 == 0 )
             xSYSTEM_CALL_STACK_INFO xSystemCallStackInfo;
             #if ( configENABLE_ACCESS_CONTROL_LIST == 1 )
-                uint32_t ulAccessControlList[ ( configPROTECTED_KERNEL_OBJECT_POOL_SIZE / portACL_ENTRY_SIZE_BITS ) + 1 ];
+                uint32_t ulAccessControlList[ ( configPROTECTED_KERNEL_OBJECT_POOL_SIZE + portACL_ENTRY_SIZE_BITS - 1U ) / portACL_ENTRY_SIZE_BITS ];
+
+/* Every task's settings on one list, linked in vPortStoreTaskMPUSettings()'s creation call and
+ * unlinked from portCLEAN_UP_TCB(). What vPortRevokeAccessToKernelObjectFromAllTasks() walks when a
+ * kernel object pool slot is freed: the kernel object pool cannot serve, because a task enters it only
+ * once its create call has returned, and it inherits its creator's list before that. */
+                struct MPU_SETTINGS * pxNextTaskSettings;
+
+                #ifdef configPICO_ADDRESS_WAIT_NOTIFY_INDEX
+
+/* The address this task waits on in vPortAddressWaitPrepare() / xPortAddressWaitBlock(), NULL when
+ * it waits on none. Written only by the task itself, read by uxPortAddressWake()'s walk -- both
+ * inside a critical section. Only ever compared, never dereferenced. */
+                    const void * pvAddressWait;
+
+/* The next task with an address recorded: the tasks whose pvAddressWait is not NULL form a list of
+ * their own, which is all uxPortAddressWake() walks. Linked by the prepare that sets the address,
+ * unlinked by the block that clears it and by portCLEAN_UP_TCB(). */
+                    struct MPU_SETTINGS * pxNextAddressWaiter;
+
+/* The counter the prepare named, NULL for none; counted down where the task leaves the list. */
+                    PortAddressWaitCounter_t * pxAddressWaitCounter;
+                #endif
             #endif
+
+/* 0, portTASK_DELETE_PENDING or portTASK_DELETE_CLAIMED. A word of its own rather than a bit in
+ * ulTaskFlags, which the task itself rewrites on every system call: the deleter runs on the other
+ * core, and a read-modify-write of a shared word would lose one side's update. */
+            uint32_t ulDeletePending;
+
+/* The task's external handle -- its kernel object pool index plus one -- once a lookup has found it,
+ * 0 until then. A cache, filled by the first lookup that scans the pool for this task and checked
+ * against the pool on every later one, so a stale or forged value is never taken on trust. It never
+ * goes stale in practice: a task keeps its slot until it is deleted, and a TCB is zeroed when it is
+ * created, so a task that inherits a dead one's address starts at 0. See prvPortTaskExternalIndex() in
+ * mpu_wrappers_v2_smp.c and xPortGetCurrentTaskExternalHandle(). */
+            uint32_t ulExternalHandle;
+
+/* The system call stack, in words, of the unprivileged tasks this task creates; 0 means
+ * configSYSTEM_CALL_STACK_SIZE. Read by pxPortInitialiseStack() in the creating task's context, written
+ * only by ulPortSetChildSystemCallStackWords() for the task that calls it. A task creates one child at
+ * a time, so a value set around a create is the one that create reads. Not inherited: a new task
+ * starts at 0. */
+            uint32_t ulChildSystemCallStackWords;
         #endif
     } xMPU_SETTINGS;
+
+/* Where PendSV_Handler() finds xMPU_SETTINGS::ulRegionGeneration, counted from the start of the TCB:
+ * xMPUSettings is the TCB's second member, behind pxTopOfStack -- the same assumption every restore
+ * path makes when it reads MAIR0 at TCB + 4. */
+    #define portMPU_SETTINGS_REGION_GENERATION_OFFSET    ( 4U + __builtin_offsetof( xMPU_SETTINGS, ulRegionGeneration ) )
 
 /**
  * @brief Read back the calling task's configurable MPU regions in MemoryRegion_t form.
@@ -367,6 +528,206 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  */
     struct xMEMORY_REGION;
     void vPortGetCurrentTaskMPURegions( struct xMEMORY_REGION * pxRegions ) /* PRIVILEGED_FUNCTION */;
+
+    #if ( configENABLE_UNPRIVILEGED_READ_ONLY_RAM == 1 )
+
+/**
+ * @brief Write the read-only RAM for the task this core is switching to (consumer-provided).
+ *
+ * Called by both restore paths on the core that switches, with the MPU off, after the incoming
+ * task's regions are programmed and before the MPU is enabled again: at the first task on each core
+ * and on every switch to a different task, not when the same task comes back. Handler mode,
+ * interrupts enabled. May use r0-r3, r12 and lr freely and must preserve the rest (AAPCS); must
+ * not touch the MPU and should be a handful of stores -- every interrupt taken meanwhile runs with
+ * the MPU off.
+ */
+        void vApplicationUnprivilegedReadOnlyRamHook( void );
+
+    #endif
+
+    #if ( ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) && defined( configPICO_ADDRESS_WAIT_NOTIFY_INDEX ) )
+
+/**
+ * @brief Address wait, the sleeping half of a futex-style wait on an arbitrary address.
+ *
+ * A wait is three steps, and the middle one belongs to the caller: vPortAddressWaitPrepare(addr)
+ * records the address in the calling task's settings (and counts the task in pxCounter, if not NULL --
+ * see PortAddressWaitCounter_t), the caller then loads the value it waits on
+ * and compares it with the one it last saw, and only if nothing changed does it call
+ * xPortAddressWaitBlock(). A uxPortAddressWake(addr) after the prepare is never lost: it leaves a
+ * notification on configPICO_ADDRESS_WAIT_NOTIFY_INDEX that ends the block at once. One before the
+ * prepare happened before the caller's load, so the compare already sees the change.
+ *
+ * The address is only compared, never dereferenced, here or anywhere in the port. What it points to
+ * and whether the caller may read it is the caller's business.
+ *
+ * A prepare not followed by a block -- the compare saw a change -- leaves the address recorded, and
+ * the task counted, until the task's next prepare or block; xPortAddressWaitBlock( 0 ) ends both at
+ * once. A wake then reaches a task that does not wait; that costs a
+ * notification the next prepare discards, which is why there is no "wake one": it could pick exactly
+ * such a task and leave the real waiter asleep.
+ *
+ * A wake walks only the tasks that have an address recorded, and when there are none it returns
+ * without a critical section: a barrier, then one load of the list head. That is safe because each
+ * side stores before it loads -- the waker its value before the wake, the waiter its list entry
+ * (inside the prepare, followed by a barrier) before its own load of the value -- so a wake that
+ * finds the list empty happened before the waiter's load, which sees the change. @p pvAddress must
+ * not be NULL; NULL is what marks a task as waiting on nothing.
+ *
+ * Privileged callers only, task context; uxPortAddressWake() also from an ISR.
+ *
+ * @return xPortAddressWaitBlock(): pdTRUE if woken, pdFALSE on timeout. uxPortAddressWake(): the
+ *         number of tasks notified.
+ */
+        void vPortAddressWaitPrepare( const void * pvAddress,
+                                      PortAddressWaitCounter_t * pxCounter ) /* PRIVILEGED_FUNCTION */;
+        BaseType_t xPortAddressWaitBlock( TickType_t xTicksToWait ) /* PRIVILEGED_FUNCTION */;
+        UBaseType_t uxPortAddressWake( const void * pvAddress ) /* PRIVILEGED_FUNCTION */;
+
+    #endif
+
+    #if ( configUSE_MPU_WRAPPERS_V1 == 0 )
+
+        struct tskTaskControlBlock;
+
+/**
+ * @brief xTaskGetCurrentTaskHandle() for an unprivileged caller, without the SVC where possible.
+ *
+ * The unprivileged branch of MPU_xTaskGetCurrentTaskHandle() branches here instead of raising the
+ * system call. The weak default in mpu_wrappers_v2_asm.c branches on to
+ * MPU_xTaskGetCurrentTaskHandleSystemCall(), i.e. it is the system call. A consumer that keeps the
+ * task's handle somewhere an unprivileged task may read and no task may write -- the read-only RAM
+ * that vApplicationUnprivilegedReadOnlyRamHook() writes, say -- overrides it and answers from there;
+ * whenever it cannot tell the answer, it calls MPU_xTaskGetCurrentTaskHandleSystemCall() and
+ * returns what that returns.
+ *
+ * Entered with CONTROL.nPRIV set, which includes a handler that interrupted an unprivileged task;
+ * an override has to tell that case apart itself. A plain function as far as its caller is
+ * concerned: AAPCS, result in r0. An override is reached only from assembly, so under LTO it needs
+ * `used` and `externally_visible`.
+ */
+        struct tskTaskControlBlock * xApplicationUnprivilegedGetCurrentTaskHandle( void );
+
+/**
+ * @brief The system call behind xTaskGetCurrentTaskHandle(), as a function of its own.
+ *
+ * Lies in the system call section and does nothing but raise the SVC, so it may be called from
+ * unprivileged code anywhere. For an override of xApplicationUnprivilegedGetCurrentTaskHandle().
+ */
+        struct tskTaskControlBlock * MPU_xTaskGetCurrentTaskHandleSystemCall( void ) /* __attribute__( ( naked ) ) FREERTOS_SYSTEM_CALL */;
+
+/**
+ * @brief The running task's external handle, if a lookup has found it already; NULL otherwise.
+ *
+ * Reads xMPU_SETTINGS::ulExternalHandle of the task on this core and nothing else -- no pool scan,
+ * which makes it short enough for vApplicationUnprivilegedReadOnlyRamHook(). NULL until the task
+ * has asked for its handle once through MPU_xTaskGetCurrentTaskHandle().
+ *
+ * Privileged callers only, with the task unable to move to the other core while it runs: handler
+ * mode, or interrupts masked.
+ */
+        struct tskTaskControlBlock * xPortGetCurrentTaskExternalHandle( void ) /* PRIVILEGED_FUNCTION */;
+
+/**
+ * @brief Set the system call stack size of the unprivileged tasks the calling task creates.
+ *
+ * Applies to every create that follows, until the next call -- so a creator that wants one size for
+ * one child sets it, creates, and restores the value this returned. Before the scheduler runs there
+ * is no calling task, and the value is the one creations from main() get.
+ *
+ * Taken as given, beyond 0 meaning configSYSTEM_CALL_STACK_SIZE: a privileged caller decides, and a
+ * stack too small for the system calls its task makes ends in a PSPLIM fault inside one of them. A
+ * request on an unprivileged task's behalf is bounded by whoever makes it. The allocation is made at
+ * the create, from the privileged heap; when it fails the task has no system call stack, exactly as
+ * with the default size.
+ *
+ * Privileged callers only.
+ *
+ * @param ulWords the size in words, 0 for configSYSTEM_CALL_STACK_SIZE.
+ * @return the previous value.
+ */
+        uint32_t ulPortSetChildSystemCallStackWords( uint32_t ulWords ) /* PRIVILEGED_FUNCTION */;
+
+/* For the task delete claim in mpu_wrappers_v2_smp.c only, inside its critical section: wakes an
+ * address wait and a pico_sync wait of xTask (an internal handle), so that a task a deleter waits for
+ * leaves its application system call without waiting out the timeout. Both waits allow a spurious
+ * return, and both notifications are counted, so one given before the task blocks is not lost. */
+        struct tskTaskControlBlock;
+        void vPortTaskDeleteKick( struct tskTaskControlBlock * xTask ) /* PRIVILEGED_FUNCTION */;
+
+/**
+ * @brief Whether a deleter has asked for the calling task (xMPU_SETTINGS::ulDeletePending non-zero).
+ *
+ * For a wait inside an application system call that should give up rather than keep the deleter
+ * waiting: the call returns, and ulSystemCallExit() parks the task.
+ *
+ * Privileged callers only.
+ */
+        BaseType_t xPortTaskDeletePending( void ) /* PRIVILEGED_FUNCTION */;
+
+/**
+ * @brief Bracket a wait that handles being aborted: between these two, a deleter ends the calling
+ * task's blocked state with xTaskAbortDelay() instead of only waiting for it.
+ *
+ * Every kernel wait of the task in between may then return early -- a receive with nothing, a take
+ * that failed, a delay cut short, portMAX_DELAY included. That is why the bracket is opt-in: code
+ * that treats a portMAX_DELAY wait as one that can only succeed must never run inside it. The wait
+ * that sees the early return asks xPortTaskDeletePending() and gives up.
+ *
+ * The enter publishes the flag before it reads ulDeletePending, the deleter publishes
+ * ulDeletePending before it reads the flag, each with a full barrier: either the enter returns
+ * pdFALSE, or the deleter sees the flag. A kick that lands before the task has blocked is lost, so
+ * the deleter repeats it every tick while it waits.
+ *
+ * @return xPortTaskEnterAbortableWait(): pdFALSE when a delete is already pending -- the flag is not
+ *         set then, and the caller gives up without waiting.
+ *
+ * Privileged callers only, task context, not nested.
+ */
+        BaseType_t xPortTaskEnterAbortableWait( void ) /* PRIVILEGED_FUNCTION */;
+        void vPortTaskLeaveAbortableWait( void ) /* PRIVILEGED_FUNCTION */;
+
+    #endif
+
+    #if ( ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) )
+
+/**
+ * @brief Clear one kernel object's bit in the access control list of every task.
+ *
+ * For the moment its kernel object pool slot is freed: the slot is handed out again at once, and a
+ * bit left standing would grant the next object in it. Covers tasks still inside their create call,
+ * which the pool does not list yet. The caller holds a critical section across this and the free, so
+ * that no grant and no inheriting create lands in between -- vPortGrantAccessToKernelObject() and
+ * vPortStoreTaskMPUSettings() take one too.
+ *
+ * Privileged callers only.
+ */
+        void vPortRevokeAccessToKernelObjectFromAllTasks( int32_t lInternalIndexOfKernelObject ) /* PRIVILEGED_FUNCTION */;
+
+/**
+ * @brief The number of tasks whose recorded creator has serial @p ulParentSerial.
+ *
+ * Counts every task from its creation call until its control block is freed, deleted tasks the idle
+ * task has not cleaned up yet included. One walk of the task list in a critical section, so it is
+ * meant for a create path, not for a loop.
+ *
+ * Privileged callers only.
+ */
+        UBaseType_t uxPortCountChildren( uint32_t ulParentSerial ) /* PRIVILEGED_FUNCTION */;
+
+/**
+ * @brief Record @p ulToSerial as the creator of every task whose creator has serial @p ulFromSerial.
+ *
+ * For deleting a whole lineage without remembering it: before a task of the lineage is gone for good,
+ * its children are handed to the lineage's root, which is the one serial the deleter keeps. Rewrites
+ * nothing else; @p ulFromSerial 0 is ignored, since every kernel task has no creator.
+ *
+ * Privileged callers only. One walk of the task list in a critical section.
+ */
+        void vPortReparentChildren( uint32_t ulFromSerial,
+                                    uint32_t ulToSerial ) /* PRIVILEGED_FUNCTION */;
+
+    #endif
 
 #endif /* configENABLE_MPU == 1 */
 /*-----------------------------------------------------------*/
@@ -394,6 +755,43 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
 #define portSVC_RAISE_PRIVILEGE            131
 #define portSVC_SYSTEM_CALL_EXIT           132
 #define portSVC_YIELD                      133
+/*-----------------------------------------------------------*/
+
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+/**
+ * @brief A refused SVC, RP2350 fork.
+ *
+ * An SVC the port refuses does not return behind the svc instruction: whatever follows it there is
+ * the next naked wrapper or code that assumes the call happened. The handler points the stacked frame
+ * at vPortRejectedSystemCall() instead -- r0 the SVC number, r1 one of the reasons below, xPSR plain
+ * Thumb state -- and that stub is a single "udf #portREJECTED_SYSTEM_CALL_UDF". The task therefore
+ * takes a usage fault at a known address, and the consumer's fault handler decides what follows,
+ * exactly as for any other fault of the task. The stub lies in the system call section, so an
+ * unprivileged task can execute it. A refused SVC taken in handler mode returns there too and
+ * faults in handler mode.
+ *
+ * What is refused, and which reason it carries: vSystemCallEnter() refuses a call from handler mode
+ * or the main stack (HANDLER_MODE), from outside the system call section (ORIGIN), inside another
+ * system call (NESTED), with no implementation behind the number (NO_IMPLEMENTATION) or without a
+ * system call stack (NO_STACK); ulSystemCallExit() an exit SVC not raised from privileged code
+ * (ORIGIN) or outside a system call (NOT_IN_SYSTEM_CALL). vPortSVCHandler_C() refuses
+ * portSVC_START_SCHEDULER not raised from privileged code (ORIGIN) and an unknown number
+ * (UNKNOWN_NUMBER) -- both only from an unprivileged thread; for privileged code it keeps ignoring
+ * the first and hands the second to vApplicationInvalidSVCHook().
+ */
+    #define portREJECTED_SYSTEM_CALL_UDF                     ( 0x5c )
+    #define portSYSTEM_CALL_REJECTED_NO_IMPLEMENTATION       ( 1UL )
+    #define portSYSTEM_CALL_REJECTED_NO_STACK                ( 2UL )
+    #define portSYSTEM_CALL_REJECTED_NESTED                  ( 3UL )
+    #define portSYSTEM_CALL_REJECTED_ORIGIN                  ( 4UL )
+    #define portSYSTEM_CALL_REJECTED_HANDLER_MODE            ( 5UL )
+    #define portSYSTEM_CALL_REJECTED_UNKNOWN_NUMBER          ( 6UL )
+    #define portSYSTEM_CALL_REJECTED_NOT_IN_SYSTEM_CALL      ( 7UL )
+
+    void vPortRejectedSystemCall( void ) /* __attribute__( ( naked ) ) FREERTOS_SYSTEM_CALL */;
+
+#endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 /*-----------------------------------------------------------*/
 
 /**

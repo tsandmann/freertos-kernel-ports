@@ -106,6 +106,14 @@
         #error "configPICO_SYNC_NOTIFY_INDEX is outside configTASK_NOTIFICATION_ARRAY_ENTRIES"
     #endif
 
+/* The interop's wait lists per hardware spin lock. A waiter goes on the list a hash of its
+ * primitive's lock_core address selects, and a notify walks only that list -- with the SDK's spin
+ * lock held and interrupts disabled. More lists shorten that walk where unrelated primitives share
+ * a striped spin lock; each costs one pointer per spin lock (NUM_SPIN_LOCKS of them). */
+    #ifndef configPICO_SYNC_WAIT_LISTS_PER_LOCK
+        #define configPICO_SYNC_WAIT_LISTS_PER_LOCK    4
+    #endif
+
 #endif /* configSUPPORT_PICO_SYNC_INTEROP */
 
 /* *INDENT-OFF* */

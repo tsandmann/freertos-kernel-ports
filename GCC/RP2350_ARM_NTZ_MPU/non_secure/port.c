@@ -35,12 +35,18 @@
  * task.h is included from an application file. */
 #define MPU_WRAPPERS_INCLUDED_FROM_API_FILE
 
+/* Standard includes. */
+#include <string.h>
+
 /* Scheduler includes. */
 #include "FreeRTOS.h"
 #include "task.h"
 #include "rp2040_config.h"
 #include "hardware/clocks.h"
 #include "hardware/exception.h"
+#if ( configENABLE_MPU == 1 )
+    #include "hardware/structs/accessctrl.h"
+#endif
 
 /* MPU includes. */
 #include "mpu_wrappers.h"
@@ -65,6 +71,15 @@
 #endif /* LIB_PICO_MULTICORE */
 
 #undef MPU_WRAPPERS_INCLUDED_FROM_API_FILE
+
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+    /* RP2350 fork: the application system call window lies between the kernel's numbers and the
+     * port's own, which start at portSVC_ALLOCATE_SECURE_CONTEXT. One number more and the
+     * application's last call would be dispatched as a port SVC instead (portmacrocommon.h). */
+    #if ( ( NUM_SYSTEM_CALLS + portNUM_APP_SYSTEM_CALLS ) > portSVC_ALLOCATE_SECURE_CONTEXT )
+        #error NUM_SYSTEM_CALLS + portNUM_APP_SYSTEM_CALLS exceeds the SVC window below portSVC_ALLOCATE_SECURE_CONTEXT.
+    #endif
+#endif
 
 /**
  * The FreeRTOS Cortex M33 port can be configured to run on the Secure Side only
@@ -152,7 +167,9 @@ typedef void ( * portISR_t )( void );
  * @brief Constants used during system call enter and exit.
  */
 #define portPSR_STACK_PADDING_MASK              ( 1UL << 9UL )
+#define portPSR_EXCEPTION_NUMBER_MASK           ( 0x1FFUL )
 #define portEXC_RETURN_STACK_FRAME_TYPE_MASK    ( 1UL << 4UL )
+#define portEXC_RETURN_PROCESS_STACK_MASK       ( 1UL << 2UL ) /* RP2350 fork: the frame is on PSP, i.e. thread mode on the process stack. */
 /*-----------------------------------------------------------*/
 
 /**
@@ -169,6 +186,7 @@ typedef void ( * portISR_t )( void );
 #define portFPCCR_ASPEN_MASK    ( 1UL << portFPCCR_ASPEN_POS )
 #define portFPCCR_LSPEN_POS     ( 30UL )
 #define portFPCCR_LSPEN_MASK    ( 1UL << portFPCCR_LSPEN_POS )
+#define portFPCCR_LSPACT_MASK   ( 1UL << 0UL )
 /*-----------------------------------------------------------*/
 
 /**
@@ -398,47 +416,59 @@ typedef void ( * portISR_t )( void );
     #include "pico/lock_core.h"
 
 /**
- * @brief One wait list per SDK spin lock, plus a direct task notification per waiter.
+ * @brief Wait lists for the SDK's pico_sync primitives, plus a direct task notification per waiter.
  *
- * Replaces the single event group this port used to park waiters on. The event group multiplexed
- * every spin lock onto at most 24 bits, and the bit is shared state: between a waiter's
- * spin_unlock() and its xEventGroupWaitBits() another waiter could consume the bit, dropping this
- * waiter's notification for good. No arrangement of that shared bit can close the window, because a
- * task cannot enqueue itself on the event group while still holding the spin lock under which it
- * checked the caller's state.
+ * A waiter links itself into a list *under the very spin lock the caller used to test its
+ * condition* (a pointer store, no blocking), releases the lock, and only then waits. A task
+ * notification is per-task state with a counter, so a notify that lands in between has already
+ * incremented the task's notification value and the wait returns immediately. A wake-up bit shared
+ * between waiters (an event group) cannot give that guarantee: a task cannot enqueue itself on it
+ * while still holding the spin lock, and in the window between the two another waiter can consume
+ * the bit and drop this waiter's notification for good.
  *
- * A task notification is per-task state with a counter, so the window disappears: the waiter links
- * itself into the list *under the very spin lock the caller used to test its condition* (a pointer
- * store, no blocking), releases the lock, and only then waits. A notify that lands in between has
- * already incremented the task's notification value, so the wait returns immediately.
+ * Node lifetime: the node lives on the blocking task's stack -- for a task inside an application system call, its
+ * system call stack. A notifier copies the task handles out of the list
+ * while still holding the spin lock (see prvPortSyncNotify()) and never touches a node afterwards. A
+ * waiter that returns unlinks its node under the lock first. A waiter that never returns, because it
+ * is deleted while it waits, has its node unlinked by vPortSyncCleanUpTask(), which
+ * portCLEAN_UP_TCB() runs before the kernel frees the stack and the port the system call stack. A handle copied out before that unlink is still on its way to
+ * the TCB, so the cleanup also waits until no notify is in flight (ulPortSyncNotifiesInFlight[]).
  *
- * Node lifetime: the node lives on the blocking task's stack. A notifier copies the task handles out
- * of the list while still holding the spin lock (see prvPortSyncNotify()) and never touches a node
- * afterwards, and a waiter always unlinks under the lock before returning — so no notifier can
- * observe a node whose owner has left.
+ * A spin lock is *not* a primitive. sem_init()/mutex_init()/queue_init() draw their lock from
+ * next_striped_spin_lock_num(), which hands out PICO_SPINLOCK_ID_STRIPED_FIRST..LAST — eight locks —
+ * round-robin across the whole firmware, so unrelated primitives routinely share one and which ones
+ * do is decided by construction order. Every list belongs to exactly one spin lock, because the lock
+ * is what makes access to it atomic. Within a lock, configPICO_SYNC_WAIT_LISTS_PER_LOCK lists split
+ * the waiters by a hash of the primitive's lock_core address (prvPortSyncListIndex()), and a notify
+ * walks only the list its primitive hashes to. The SDK calls the notify with the spin lock taken by
+ * spin_lock_blocking(), i.e. with interrupts disabled, so the walk is interrupt latency: it grows
+ * with the waiters on primitives that share both the lock and the hash, not with every waiter on the
+ * stripe.
  *
- * One list per spin lock is *not* one list per primitive. sem_init()/mutex_init()/queue_init() draw
- * their lock from next_striped_spin_lock_num(), which hands out PICO_SPINLOCK_ID_STRIPED_FIRST..LAST
- * — eight locks — round-robin across the whole firmware, so unrelated primitives routinely share one
- * and which ones do is decided by construction order. The list must stay keyed on the lock, because
- * the lock is what makes access to it atomic; but waking every task on it would wake tasks blocked on
- * an entirely different primitive. Each of those re-checks its own condition, fails, and sleeps
- * again — and since the SDK's acquire paths are do/while loops, that costs a full extra block/wake
- * round each, charged to the notifier's core.
- *
- * Hence pxLockCore: waiters record the primitive they are actually waiting on, and prvPortSyncNotify()
- * skips the ones that do not match. Safe because every SDK primitive pairs its wait and its notify on
- * the same lock_core object (&sem->core, &mtx->core, &q->core, &sleep_notifier) — filtering is
- * stricter than the SDK's own default (a global __sev()), never looser.
+ * A list still holds foreign waiters where two primitives collide, and waking them would wake tasks
+ * blocked on an entirely different primitive. Each of those re-checks its own condition, fails, and
+ * sleeps again — and since the SDK's acquire paths are do/while loops, that costs a full extra
+ * block/wake round each, charged to the notifier's core. Hence pxLockCore: waiters record the
+ * primitive they are actually waiting on, and prvPortSyncNotify() skips the ones that do not match.
+ * Safe because every SDK primitive pairs its wait and its notify on the same lock_core object
+ * (&sem->core, &mtx->core, &q->core, &sleep_notifier) — filtering is stricter than the SDK's own
+ * default (a global __sev()), never looser.
  */
     typedef struct PortSyncWaiter
     {
         struct PortSyncWaiter * pxNext;
         TaskHandle_t xTask;
-        const struct lock_core * pxLockCore; /* the primitive waited on; see the note on striping below */
+        const struct lock_core * pxLockCore; /* the primitive waited on; see the note on striping above */
     } PortSyncWaiter_t;
 
-    static PortSyncWaiter_t * pxPortSyncWaitLists[ NUM_SPIN_LOCKS ];
+/* configPICO_SYNC_WAIT_LISTS_PER_LOCK consecutive lists per spin lock, lock 0 first. */
+    static PortSyncWaiter_t * pxPortSyncWaitLists[ NUM_SPIN_LOCKS * configPICO_SYNC_WAIT_LISTS_PER_LOCK ];
+
+/* Notify passes in flight per lock: raised under the lock before a pass takes the first node off the
+ * list, dropped once the pass has delivered its handles with the lock released. vPortSyncCleanUpTask()
+ * waits for every one of them to drain before the kernel may free a TCB. Atomic, because the drop
+ * happens without the lock. */
+    static uint32_t ulPortSyncNotifiesInFlight[ NUM_SPIN_LOCKS ];
 
 /* Task handles copied out per pass while the spin lock is held. More waiters than this on one lock
  * simply take another pass; the notify itself always happens with the lock released. */
@@ -449,8 +479,7 @@ typedef void ( * portISR_t )( void );
     static void prvPortSyncNotify( spin_lock_t * pxSpinLock,
                                    uint32_t ulLockNum,
                                    const struct lock_core * pxLockCore,
-                                   uint32_t ulSave,
-                                   BaseType_t xFromISR );
+                                   uint32_t ulSave );
 
     #if ( configNUMBER_OF_CORES == 1 )
         /* One bit per spin lock (NUM_SPIN_LOCKS <= 32), collected on a non-FreeRTOS core and handed
@@ -533,8 +562,11 @@ void SysTick_Handler( void ) PRIVILEGED_FUNCTION;
 
 /**
  * @brief C part of SVC handler.
+ *
+ * RP2350 fork: @p ulLR is the EXC_RETURN the SVC was taken with.
  */
-portDONT_DISCARD void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) PRIVILEGED_FUNCTION;
+portDONT_DISCARD void vPortSVCHandler_C( uint32_t * pulCallerStackAddress,
+                                         uint32_t ulLR ) PRIVILEGED_FUNCTION;
 
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
 
@@ -545,10 +577,20 @@ portDONT_DISCARD void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) PRIV
  * @param pulTaskStack The current SP when the SVC was raised.
  * @param ulLR The value of Link Register (EXC_RETURN) in the SVC handler.
  * @param ucSystemCallNumber The system call number of the system call.
+ * @param ulSystemCallLocation RP2350 fork: the stacked PC the assembly SVC handler read the number
+ * through, so the location checked here is the one the number came from.
  */
     void vSystemCallEnter( uint32_t * pulTaskStack,
                            uint32_t ulLR,
-                           uint8_t ucSystemCallNumber ) PRIVILEGED_FUNCTION;
+                           uint8_t ucSystemCallNumber,
+                           uint32_t ulSystemCallLocation ) PRIVILEGED_FUNCTION;
+
+/**
+ * @brief Where vSystemCallEnter() sends a task marked for deletion instead of into its next
+ * application system call, and ulSystemCallExit() instead of back out of its current one. Deletes
+ * the task; never returns.
+ */
+    static void prvPortParkTaskForDelete( void ) PRIVILEGED_FUNCTION;
 
 #endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 
@@ -569,9 +611,12 @@ portDONT_DISCARD void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) PRIV
  *
  * @param pulSystemCallStack The current SP when the SVC was raised.
  * @param ulLR The value of Link Register (EXC_RETURN) in the SVC handler.
+ *
+ * @return The EXC_RETURN the SVC handler returns with. RP2350 fork: ulLR, except for a call
+ * entered without FP context whose implementation used the FPU -- see the function.
  */
-    void vSystemCallExit( uint32_t * pulSystemCallStack,
-                          uint32_t ulLR ) PRIVILEGED_FUNCTION;
+    uint32_t ulSystemCallExit( uint32_t * pulSystemCallStack,
+                               uint32_t ulLR ) PRIVILEGED_FUNCTION;
 
 #endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 
@@ -649,6 +694,10 @@ void vPortSetupTimerInterrupt( void ) __attribute__( ( weak ) );
 PRIVILEGED_DATA static volatile uint32_t ulCriticalNesting = 0xaaaaaaaaUL;
 #else /* #if ( configNUMBER_OF_CORES == 1 ) */
 PRIVILEGED_DATA volatile uint32_t ulCriticalNestings[ configNUMBER_OF_CORES ] = { 0 };
+
+/* The owner and recursion record behind vPortRecursiveLock() (portmacro.h), one per image. */
+PRIVILEGED_DATA volatile uint8_t ucOwnedByCore[ portMAX_CORE_COUNT ][ portRTOS_SPINLOCK_COUNT ];
+PRIVILEGED_DATA volatile uint8_t ucRecursionCountByLock[ portRTOS_SPINLOCK_COUNT ];
 
 #endif /* #if ( configNUMBER_OF_CORES == 1 ) */
 #if ( configUSE_TICKLESS_IDLE == 1 )
@@ -904,9 +953,8 @@ __attribute__( ( weak ) ) void vPortSetupTimerInterrupt( void ) /* PRIVILEGED_FU
         /* Derive the tickless constants from the live clk_sys rate — the same source the runtime
          * SysTick LOAD below uses. The SysTick runs from the core clock here
          * (portNVIC_SYSTICK_CLK_BIT_CONFIG == portNVIC_SYSTICK_CLK_BIT), so its rate is clk_sys.
-         * The generic ARMv8-M code referenced the compile-time configSYSTICK_CLOCK_HZ /
-         * configCPU_CLOCK_HZ, neither of which this port defines, so configUSE_TICKLESS_IDLE 1
-         * failed to compile at all before this fix. */
+         * This port defines neither of the compile-time configSYSTICK_CLOCK_HZ /
+         * configCPU_CLOCK_HZ that the generic ARMv8-M code computes them from. */
         const uint32_t ulSysTickClockHz = clock_get_hz( clk_sys );
         ulTimerCountsForOneTick = ( ulSysTickClockHz / configTICK_RATE_HZ );
         xMaximumPossibleSuppressedTicks = portMAX_24_BIT_NUMBER / ulTimerCountsForOneTick;
@@ -943,7 +991,17 @@ static void prvTaskExitError( void )
      * to be triggered if configASSERT() is defined, then stop here so
      * application writers can catch the error. */
     configASSERT( portGET_CRITICAL_NESTING_COUNT( portGET_CORE_ID() ) == ~0UL );
-    portDISABLE_INTERRUPTS();
+
+    #if ( configENABLE_MPU == 1 )
+        /* RP2350 fork: the out-of-line mask, not portDISABLE_INTERRUPTS(), which is inline in this
+         * file (portmacro.h). This function is the one of the port that lies in unprivileged flash --
+         * an unprivileged task returning from its function lands here. Inline, its "msr basepri"
+         * would be ignored and the task would spin below with interrupts enabled; the call into
+         * privileged flash faults instead, and the task's fault is handled like any other. */
+        ( void ) ulSetInterruptMask();
+    #else
+        portDISABLE_INTERRUPTS();
+    #endif
 
     while( ulDummy == 0 )
     {
@@ -1000,6 +1058,11 @@ static void prvTaskExitError( void )
             extern uint32_t __privileged_sram_end__[];
         #endif /* defined( __ARMCC_VERSION ) */
 
+        #if ( configENABLE_UNPRIVILEGED_READ_ONLY_RAM == 1 )
+            extern uint32_t __unprivileged_ro_ram_start__[];
+            extern uint32_t __unprivileged_ro_ram_end__[];
+        #endif
+
         /* __syscalls_flash_end__ and __unprivileged_flash_start__ are not declared here.
          * The merged region below runs from the first of the two sections to the last
          * byte of the second, so the boundary between them is never read - the linker fragment
@@ -1046,7 +1109,17 @@ static void prvTaskExitError( void )
              * bank are Non-secure accesses, and ACCESSCTRL.GPIO_NSMASK0/1 -- which resets to 0,
              * i.e. every GPIO Secure-only -- decides per pin whether they take effect at all.
              *
+             * That second gate is what the region is safe under, so it is checked rather than
+             * assumed, on every core that programs the region: a pin given to the Non-secure side
+             * before this point would be driven by every task through the mirror. Not an assertion
+             * -- configASSERT() is empty in a release build, which is where it matters.
+             *
              * Device memory (attribute 1) and execute never. */
+            if( ( accessctrl_hw->gpio_nsmask[ 0 ] != 0UL ) || ( accessctrl_hw->gpio_nsmask[ 1 ] != 0UL ) )
+            {
+                panic( "MPU: ACCESSCTRL.GPIO_NSMASK not 0, the SIO mirror region would expose GPIOs to every task" );
+            }
+
             portMPU_RNR_REG = portUNPRIVILEGED_SIO_NONSEC_REGION;
             portMPU_RBAR_REG = ( ( ( uint32_t ) SIO_NONSEC_BASE ) & portMPU_RBAR_ADDRESS_MASK ) |
                                ( portMPU_REGION_NON_SHAREABLE ) |
@@ -1065,6 +1138,29 @@ static void prvTaskExitError( void )
             portMPU_RLAR_REG = ( ( ( uint32_t ) __privileged_sram_end__ ) & portMPU_RLAR_ADDRESS_MASK ) |
                                ( portMPU_RLAR_ATTR_INDEX0 ) |
                                ( portMPU_RLAR_REGION_ENABLE );
+
+            /* RAM every task may read and none may write while the MPU is on (item 4 of the region
+             * list in portmacrocommon.h). An empty run -- the end symbol one below the start --
+             * leaves the region disabled, as does configENABLE_UNPRIVILEGED_READ_ONLY_RAM == 0;
+             * written either way, so that nothing a previous image left in the register survives. */
+            portMPU_RNR_REG = portUNPRIVILEGED_READ_ONLY_RAM_REGION;
+            #if ( configENABLE_UNPRIVILEGED_READ_ONLY_RAM == 1 )
+                if( ( uint32_t ) __unprivileged_ro_ram_end__ > ( uint32_t ) __unprivileged_ro_ram_start__ )
+                {
+                    portMPU_RBAR_REG = ( ( ( uint32_t ) __unprivileged_ro_ram_start__ ) & portMPU_RBAR_ADDRESS_MASK ) |
+                                       ( portMPU_REGION_NON_SHAREABLE ) |
+                                       ( portMPU_REGION_READ_ONLY ) |
+                                       ( portMPU_REGION_EXECUTE_NEVER );
+                    portMPU_RLAR_REG = ( ( ( uint32_t ) __unprivileged_ro_ram_end__ ) & portMPU_RLAR_ADDRESS_MASK ) |
+                                       ( portMPU_RLAR_ATTR_INDEX0 ) |
+                                       ( portMPU_RLAR_REGION_ENABLE );
+                }
+                else
+            #endif /* configENABLE_UNPRIVILEGED_READ_ONLY_RAM */
+            {
+                portMPU_RBAR_REG = 0UL;
+                portMPU_RLAR_REG = 0UL;
+            }
 
             /* Enable mem fault. */
             portSCB_SYS_HANDLER_CTRL_STATE_REG |= portSCB_MEM_FAULT_ENABLE_BIT;
@@ -1198,10 +1294,102 @@ void SysTick_Handler( void ) /* PRIVILEGED_FUNCTION */
         #define portGET_CURRENT_TCB()    ( pxCurrentTCBs[ portGET_CORE_ID() ] )
     #endif /* configNUMBER_OF_CORES == 1 */
 
+/*
+ * @brief The settings of the task running on this core, read straight out of its TCB.
+ *
+ * xMPUSettings is the TCB's second member, behind pxTopOfStack -- the layout every restore path in
+ * portasm.c relies on when it reads MAIR0 at TCB + 4. xTaskGetMPUSettings() would cost a call and,
+ * on SMP, a critical section to resolve "the calling task", once per system call entry and once per
+ * exit. For handler mode, or with interrupts masked, where the core number cannot go stale.
+ */
+    #define portGET_CURRENT_MPU_SETTINGS()    ( ( xMPU_SETTINGS * ) ( ( ( uint8_t * ) portGET_CURRENT_TCB() ) + sizeof( StackType_t * ) ) )
+
+/*
+ * @brief The region generation each core's MPU holds (xMPU_SETTINGS::ulRegionGeneration).
+ *
+ * Written by the restore paths only, each for its own core: PendSV_Handler() when it programs the
+ * MPU, vPortSVCHandler_C() before the first task. 0 is never handed out, so the first switch on a
+ * core always programs.
+ */
+    PRIVILEGED_DATA portDONT_DISCARD uint32_t ulPortProgrammedRegionGeneration[ configNUMBER_OF_CORES ] = { 0 };
+
 #endif /* configENABLE_MPU == 1 */
 /*-----------------------------------------------------------*/
 
-void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTION portDONT_DISCARD */
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+/* See portREJECTED_SYSTEM_CALL_UDF in portmacrocommon.h. Naked and in the system call section, so an
+ * unprivileged task returned here executes it; the udf is its first instruction, so the faulting PC
+ * is the stub's own address. */
+    void vPortRejectedSystemCall( void ) __attribute__( ( naked ) ) FREERTOS_SYSTEM_CALL;
+
+    void vPortRejectedSystemCall( void ) /* __attribute__( ( naked ) ) FREERTOS_SYSTEM_CALL */
+    {
+        __asm volatile ( "udf %0 \n" ::"i" ( portREJECTED_SYSTEM_CALL_UDF ) : "memory" );
+    }
+
+/*-----------------------------------------------------------*/
+
+/* Point an SVC's stacked frame at vPortRejectedSystemCall() instead of behind the svc. r0 and r1 carry
+ * the number and the reason into the fault the stub raises. xPSR is plain Thumb state -- a svc may sit
+ * in an IT block, whose state must not reach the stub -- except bit 9, which tells the exception return
+ * how the hardware aligned the frame and must survive. */
+    static void prvPortRejectSystemCall( uint32_t * pulFrame,
+                                         uint32_t ulSystemCallNumber,
+                                         uint32_t ulReason ) PRIVILEGED_FUNCTION;
+
+    static void prvPortRejectSystemCall( uint32_t * pulFrame,
+                                         uint32_t ulSystemCallNumber,
+                                         uint32_t ulReason ) /* PRIVILEGED_FUNCTION */
+    {
+        pulFrame[ 0 ] = ulSystemCallNumber;
+        pulFrame[ 1 ] = ulReason;
+        pulFrame[ portOFFSET_TO_PC ] = ( ( uint32_t ) vPortRejectedSystemCall ) & ~1UL;
+        pulFrame[ portOFFSET_TO_PSR ] = portINITIAL_XPSR | ( pulFrame[ portOFFSET_TO_PSR ] & portPSR_STACK_PADDING_MASK );
+    }
+
+/*-----------------------------------------------------------*/
+
+/* Copy an exception frame of ulWords words (8 or 26) four at a time with ldm/stm, and the rest word by
+ * word. Both pointers are word aligned. */
+    static portFORCE_INLINE void prvPortCopyFrame( uint32_t * pulDestination,
+                                                   const uint32_t * pulSource,
+                                                   uint32_t ulWords )
+    {
+        while( ulWords >= 4UL )
+        {
+            __asm volatile (
+                " ldmia %0!, {r4-r7}  \n"
+                " stmia %1!, {r4-r7}  \n"
+                : "+r" ( pulSource ), "+r" ( pulDestination )
+                :: "r4", "r5", "r6", "r7", "memory"
+                );
+            ulWords -= 4UL;
+        }
+
+        while( ulWords > 0UL )
+        {
+            *pulDestination = *pulSource;
+            pulDestination++;
+            pulSource++;
+            ulWords--;
+        }
+    }
+
+/*-----------------------------------------------------------*/
+
+    struct tskTaskControlBlock * xPortGetCurrentTaskExternalHandle( void ) PRIVILEGED_FUNCTION;
+
+    struct tskTaskControlBlock * xPortGetCurrentTaskExternalHandle( void ) /* PRIVILEGED_FUNCTION */
+    {
+        return ( struct tskTaskControlBlock * ) portGET_CURRENT_MPU_SETTINGS()->ulExternalHandle;
+    }
+
+#endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
+/*-----------------------------------------------------------*/
+
+void vPortSVCHandler_C( uint32_t * pulCallerStackAddress,
+                        uint32_t ulLR ) /* PRIVILEGED_FUNCTION portDONT_DISCARD */
 {
     #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 1 ) )
         #if defined( __ARMCC_VERSION )
@@ -1240,6 +1428,19 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
         #endif /* configENABLE_MPU */
     #endif /* configENABLE_TRUSTZONE */
     uint8_t ucSVCNumber;
+
+    #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+        /* RP2350 fork: the SVC came from an unprivileged thread -- thread mode on the process stack,
+         * CONTROL.nPRIV set. Only such a caller is refused through vPortRejectedSystemCall() here;
+         * privileged code keeps upstream's handling. */
+        uint32_t ulControl;
+        BaseType_t xFromUnprivilegedThread;
+
+        __asm volatile ( "mrs %0, control" : "=r" ( ulControl ) );
+        xFromUnprivilegedThread = ( ( ( ulLR & 0xcUL ) == 0xcUL ) && ( ( ulControl & portCONTROL_PRIVILEGED_MASK ) != 0UL ) ) ? pdTRUE : pdFALSE;
+    #else
+        ( void ) ulLR;
+    #endif
 
     /* Register are stored on the stack in the following order - R0, R1, R2, R3,
      * R12, LR, PC, xPSR. */
@@ -1324,11 +1525,23 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
                 }
                 #endif /* configENABLE_FPU */
 
+                #if ( configENABLE_MPU == 1 )
+                    /* RP2350 fork: vRestoreContextOfFirstTask() programs this core's MPU for the
+                     * first task unconditionally; recorded so that PendSV_Handler() can tell later. */
+                    ulPortProgrammedRegionGeneration[ portGET_CORE_ID() ] = portGET_CURRENT_MPU_SETTINGS()->ulRegionGeneration;
+                #endif
+
                 /* Setup the context of the first task so that the first task starts
                  * executing. */
                 vRestoreContextOfFirstTask();
             #if ( configENABLE_MPU == 1 )
             }
+                #if ( configUSE_MPU_WRAPPERS_V1 == 0 )
+                    else if( xFromUnprivilegedThread != pdFALSE )
+                    {
+                        prvPortRejectSystemCall( pulCallerStackAddress, ucSVCNumber, portSYSTEM_CALL_REJECTED_ORIGIN );
+                    }
+                #endif
             #endif /* configENABLE_MPU */
             break;
 
@@ -1352,11 +1565,43 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
             #endif /* configENABLE_MPU == 1 */
 
         default:
+            #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+                /* RP2350 fork: an unprivileged task can raise any number from its own code. That is
+                 * its fault, not the system's, so it faults like any other of its mistakes instead of
+                 * reaching the hook -- which a consumer typically makes halt the system. */
+                if( xFromUnprivilegedThread != pdFALSE )
+                {
+                    prvPortRejectSystemCall( pulCallerStackAddress, ucSVCNumber, portSYSTEM_CALL_REJECTED_UNKNOWN_NUMBER );
+                    break;
+                }
+            #endif
+
             /* Incorrect SVC call. */
             configASSERT( pdFALSE );
+
+            #if ( configENABLE_MPU == 1 )
+                vApplicationInvalidSVCHook( ucSVCNumber, ulPC );
+            #endif /* configENABLE_MPU == 1 */
     }
 }
 /*-----------------------------------------------------------*/
+
+#if ( configENABLE_MPU == 1 )
+
+/* Weak default for the invalid-SVC hook declared in portmacro.h. It does nothing, and configASSERT()
+ * is empty under NDEBUG, so without an override a stray SVC returns to its caller unreported -- the
+ * override is where a consumer makes it loud. An override need not sit in privileged flash --
+ * privileged code may execute the unprivileged text region. Reached for privileged code and handler
+ * mode only: an unprivileged thread's unknown number is refused through vPortRejectedSystemCall(). */
+    __attribute__( ( weak ) ) void vApplicationInvalidSVCHook( uint8_t ucSVCNumber,
+                                                               uint32_t ulPC ) /* PRIVILEGED_FUNCTION */
+    {
+        ( void ) ucSVCNumber;
+        ( void ) ulPC;
+    }
+/*-----------------------------------------------------------*/
+
+#endif /* configENABLE_MPU == 1 */
 
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
 
@@ -1391,13 +1636,14 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
     void vSystemCallEnter( uint32_t * pulTaskStack,
                            uint32_t ulLR,
-                           uint8_t ucSystemCallNumber ) /* PRIVILEGED_FUNCTION */
+                           uint8_t ucSystemCallNumber,
+                           uint32_t ulSystemCallLocation ) /* PRIVILEGED_FUNCTION */
     {
-        extern UBaseType_t uxSystemCallImplementations[ NUM_SYSTEM_CALLS ];
+        extern const UBaseType_t uxSystemCallImplementations[ NUM_SYSTEM_CALLS ];
         extern const UBaseType_t uxAppSystemCallImplementations[ portNUM_APP_SYSTEM_CALLS ];
         xMPU_SETTINGS * pxMpuSettings;
         uint32_t * pulSystemCallStack;
-        uint32_t ulHardwareSavedExceptionFrameSize, ulSystemCallLocation, i;
+        uint32_t ulHardwareSavedExceptionFrameSize, ulReason;
         UBaseType_t uxSystemCallImplementation;
 
         #if defined( __ARMCC_VERSION )
@@ -1411,8 +1657,26 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
             extern uint32_t __syscalls_flash_end__[];
         #endif /* #if defined( __ARMCC_VERSION ) */
 
-        ulSystemCallLocation = pulTaskStack[ portOFFSET_TO_PC ];
-        pxMpuSettings = xTaskGetMPUSettings( portGET_CURRENT_TCB() );
+        /* RP2350 fork: a system call is a thread on its process stack calling down. An SVC taken from
+         * handler mode, or from a thread on the main stack, is none: there is no task whose system
+         * call stack it could run on -- before the scheduler starts there is not even a current TCB --
+         * so this is checked before anything else is read.
+         *
+         * From handler mode the return goes back into the interrupted handler, and the hardware
+         * refuses a return to handler mode whose stacked xPSR carries no exception number (INVPC)
+         * instead of executing the stub. So the exception number goes back into the frame that
+         * prvPortRejectSystemCall() rewrote. This frame is on the main stack, which no task can
+         * write; a thread on the main stack stacked 0 there, and gets 0 back. */
+        if( ( ulLR & portEXC_RETURN_PROCESS_STACK_MASK ) == 0UL )
+        {
+            const uint32_t ulExceptionNumber = pulTaskStack[ portOFFSET_TO_PSR ] & portPSR_EXCEPTION_NUMBER_MASK;
+
+            prvPortRejectSystemCall( pulTaskStack, ucSystemCallNumber, portSYSTEM_CALL_REJECTED_HANDLER_MODE );
+            pulTaskStack[ portOFFSET_TO_PSR ] |= ulExceptionNumber;
+            return;
+        }
+
+        pxMpuSettings = portGET_CURRENT_MPU_SETTINGS();
 
         /* Pick the table the number belongs to. The assembly SVC handler
          * has already checked that the number is below portLAST_APP_SYSTEM_CALL, so the only
@@ -1438,10 +1702,41 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
          *    because the assembly SVC handler checks that before calling
          *    this function.
          */
-        if( ( ulSystemCallLocation >= ( uint32_t ) __syscalls_flash_start__ ) &&
-            ( ulSystemCallLocation <= ( uint32_t ) __syscalls_flash_end__ ) &&
-            ( pxMpuSettings->xSystemCallStackInfo.pulTaskStack == NULL ) &&
-            ( uxSystemCallImplementation != ( UBaseType_t ) 0 ) )
+        /* RP2350 fork: condition 5 is the fork's, and it is what makes the on-demand system call
+         * stack safe. A privileged task has none (portmacrocommon.h), and it also has no way to get
+         * here -- every wrapper branches straight to the implementation for a privileged caller. The
+         * check is the backstop for the case that is left: a privileged task that raises the SVC by
+         * some route nobody intended.
+         *
+         * A call that fails a check does not return behind its svc but into vPortRejectedSystemCall(),
+         * and faults there (portREJECTED_SYSTEM_CALL_UDF in portmacrocommon.h). */
+        if( ( ulSystemCallLocation < ( uint32_t ) __syscalls_flash_start__ ) ||
+            ( ulSystemCallLocation > ( uint32_t ) __syscalls_flash_end__ ) )
+        {
+            ulReason = portSYSTEM_CALL_REJECTED_ORIGIN;
+        }
+        else if( pxMpuSettings->xSystemCallStackInfo.pulTaskStack != NULL )
+        {
+            ulReason = portSYSTEM_CALL_REJECTED_NESTED;
+        }
+        else if( uxSystemCallImplementation == ( UBaseType_t ) 0 )
+        {
+            ulReason = portSYSTEM_CALL_REJECTED_NO_IMPLEMENTATION;
+        }
+        else if( pxMpuSettings->xSystemCallStackInfo.pulSystemCallStack == NULL )
+        {
+            ulReason = portSYSTEM_CALL_REJECTED_NO_STACK;
+        }
+        else
+        {
+            ulReason = 0UL;
+        }
+
+        if( ulReason != 0UL )
+        {
+            prvPortRejectSystemCall( pulTaskStack, ucSystemCallNumber, ulReason );
+        }
+        else
         {
             pulSystemCallStack = pxMpuSettings->xSystemCallStackInfo.pulSystemCallStack;
 
@@ -1460,11 +1755,15 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
                         " vpop  {s0}         \n" /* Nullify the affect of the above instruction. */
                         ::: "memory"
                         );
+
+                    /* RP2350 fork: for ulSystemCallExit(), see portSYSTEM_CALL_EXTENDED_FRAME_FLAG. */
+                    pxMpuSettings->ulTaskFlags |= portSYSTEM_CALL_EXTENDED_FRAME_FLAG;
                 }
                 else
                 {
                     /* Standard frame i.e. FPU not in use. */
                     ulHardwareSavedExceptionFrameSize = 8;
+                    pxMpuSettings->ulTaskFlags &= ( ~portSYSTEM_CALL_EXTENDED_FRAME_FLAG );
                 }
             }
             #else /* if ( ( configENABLE_FPU == 1 ) || ( configENABLE_MVE == 1 ) ) */
@@ -1475,11 +1774,16 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
             /* Diagnostic padding, see ulSystemCallStackPadWords above. Clamped so that the frame
              * copy below always fits: an overrun must be the handler's, taken in thread mode with
-             * PSPLIM reporting it, never the kernel's in handler mode. */
+             * PSPLIM reporting it, never the kernel's in handler mode.
+             *
+             * The room is the distance between the two pointers, not the buffer's length: both are
+             * aligned inwards in vPortStoreTaskMPUSettings(), so the usable run is up to two words
+             * shorter than the allocation, and a clamp against the length would let the frame copy
+             * land below the buffer -- on the allocator's header of the block. */
             if( ulSystemCallStackPadWords > 0UL )
             {
                 uint32_t ulPad = ulSystemCallStackPadWords;
-                const uint32_t ulMaxPad = ( uint32_t ) configSYSTEM_CALL_STACK_SIZE - ulHardwareSavedExceptionFrameSize;
+                const uint32_t ulMaxPad = ( uint32_t ) ( pulSystemCallStack - pxMpuSettings->xSystemCallStackInfo.pulSystemCallStackLimit ) - ulHardwareSavedExceptionFrameSize;
 
                 if( ulPad > ulMaxPad )
                 {
@@ -1492,17 +1796,18 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
             /* Make space on the system call stack for the stack frame. */
             pulSystemCallStack = pulSystemCallStack - ulHardwareSavedExceptionFrameSize;
 
-            /* Copy the stack frame. */
-            for( i = 0; i < ulHardwareSavedExceptionFrameSize; i++ )
-            {
-                pulSystemCallStack[ i ] = pulTaskStack[ i ];
-            }
+            /* Copy the stack frame.
+             *
+             * RP2350 fork: once, and everything below reads the copy rather than the task's stack -- the
+             * copy lies in privileged memory, the original in memory the task, or a task sharing its
+             * region, may still write while this runs on another core. */
+            prvPortCopyFrame( pulSystemCallStack, pulTaskStack, ulHardwareSavedExceptionFrameSize );
 
             /* Store the value of the Link Register before the SVC was raised.
              * It contains the address of the caller of the System Call entry
              * point (i.e. the caller of the MPU_<API>). We need to restore it
              * when we exit from the system call. */
-            pxMpuSettings->xSystemCallStackInfo.ulLinkRegisterAtSystemCallEntry = pulTaskStack[ portOFFSET_TO_LR ];
+            pxMpuSettings->xSystemCallStackInfo.ulLinkRegisterAtSystemCallEntry = pulSystemCallStack[ portOFFSET_TO_LR ];
             /* Store the value of the PSPLIM register before the SVC was raised.
              * We need to restore it when we exit from the system call. */
             #if ( portUSE_PSPLIM_REGISTER == 1 )
@@ -1519,6 +1824,31 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
             }
             #endif
 
+            /* RP2350 fork: remember whether this is an application system call, for
+             * xPortIsAuthorizedToAccessBufferFromWrapper(). Cleared again on exit.
+             *
+             * An application system call is also where a task marked for deletion stops: it is parked
+             * instead (prvPortParkTaskForDelete()), so that it never starts privileged work its deleter
+             * would cut off halfway. The flag is published before ulDeletePending is read, and the
+             * deleter publishes ulDeletePending before it reads the flag (MPU_xPortTaskDeleteSettled()
+             * in mpu_wrappers_v2_smp.c), with a full barrier on each side -- so at least one of the
+             * two sees the other: either this call parks, or the deleter waits for it to end. */
+            if( ucSystemCallNumber >= ( uint8_t ) portFIRST_APP_SYSTEM_CALL )
+            {
+                pxMpuSettings->ulTaskFlags |= portTASK_IN_APP_SYSTEM_CALL_FLAG;
+                __atomic_thread_fence( __ATOMIC_SEQ_CST );
+
+                if( __atomic_load_n( &( pxMpuSettings->ulDeletePending ), __ATOMIC_RELAXED ) != 0UL )
+                {
+                    pxMpuSettings->ulTaskFlags &= ( ~portTASK_IN_APP_SYSTEM_CALL_FLAG );
+                    uxSystemCallImplementation = ( UBaseType_t ) prvPortParkTaskForDelete;
+                }
+            }
+            else
+            {
+                pxMpuSettings->ulTaskFlags &= ( ~portTASK_IN_APP_SYSTEM_CALL_FLAG );
+            }
+
             /* Start executing the system call upon returning from this handler. */
             pulSystemCallStack[ portOFFSET_TO_PC ] = uxSystemCallImplementation;
             /* Raise a request to exit from the system call upon finishing the
@@ -1531,7 +1861,7 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
             /* Record if the hardware used padding to force the stack pointer
              * to be double word aligned. */
-            if( ( pulTaskStack[ portOFFSET_TO_PSR ] & portPSR_STACK_PADDING_MASK ) == portPSR_STACK_PADDING_MASK )
+            if( ( pulSystemCallStack[ portOFFSET_TO_PSR ] & portPSR_STACK_PADDING_MASK ) == portPSR_STACK_PADDING_MASK )
             {
                 pxMpuSettings->ulTaskFlags |= portSTACK_FRAME_HAS_PADDING_FLAG;
             }
@@ -1542,8 +1872,10 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
             /* We ensure in pxPortInitialiseStack that the system call stack is
              * double word aligned and therefore, there is no need of padding.
-             * Clear the bit[9] of stacked xPSR. */
-            pulSystemCallStack[ portOFFSET_TO_PSR ] &= ( ~portPSR_STACK_PADDING_MASK );
+             *
+             * RP2350 fork: the implementation starts in plain Thumb state, not with the caller's flags,
+             * IT state or exception number -- bit 9 clear, since the system call stack needs no padding. */
+            pulSystemCallStack[ portOFFSET_TO_PSR ] = portINITIAL_XPSR;
 
             /* Raise the privilege for the duration of the system call. */
             __asm volatile (
@@ -1561,6 +1893,24 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
 
+/* The replacement in mpu_wrappers_v2_smp.c, whose NULL form is the claiming self-delete. */
+    void MPU_vTaskDelete( TaskHandle_t xTaskToDelete ) PRIVILEGED_FUNCTION;
+
+/* Runs like a system call implementation -- privileged, on the task's system call stack -- and
+ * deletes the task. It claims itself like any deleter would; if a deleter claimed it first, it waits
+ * for that one instead (prvPortTaskDeleteSelf() in mpu_wrappers_v2_smp.c). Deleting rather than
+ * waiting is what keeps the task from outliving a deleter that stopped waiting for it
+ * (MPU_xPortTaskDeleteSettled() returning portTASK_DELETE_DEFERRED): nobody else comes back for it. */
+    static void prvPortParkTaskForDelete( void ) /* PRIVILEGED_FUNCTION */
+    {
+        MPU_vTaskDelete( NULL );
+    }
+
+#endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
+/*-----------------------------------------------------------*/
+
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
     void vRequestSystemCallExit( void ) /* __attribute__( ( naked ) ) PRIVILEGED_FUNCTION */
     {
         __asm volatile ( "svc %0 \n" ::"i" ( portSVC_SYSTEM_CALL_EXIT ) : "memory" );
@@ -1571,12 +1921,12 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
 
-    void vSystemCallExit( uint32_t * pulSystemCallStack,
-                          uint32_t ulLR ) /* PRIVILEGED_FUNCTION */
+    uint32_t ulSystemCallExit( uint32_t * pulSystemCallStack,
+                               uint32_t ulLR ) /* PRIVILEGED_FUNCTION */
     {
         xMPU_SETTINGS * pxMpuSettings;
         uint32_t * pulTaskStack;
-        uint32_t ulHardwareSavedExceptionFrameSize, ulSystemCallLocation, i;
+        uint32_t ulHardwareSavedExceptionFrameSize, ulSystemCallLocation;
 
         #if defined( __ARMCC_VERSION )
             /* Declaration when these variable are defined in code instead of being
@@ -1590,7 +1940,15 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
         #endif /* #if defined( __ARMCC_VERSION ) */
 
         ulSystemCallLocation = pulSystemCallStack[ portOFFSET_TO_PC ];
-        pxMpuSettings = xTaskGetMPUSettings( portGET_CURRENT_TCB() );
+
+        /* RP2350 fork: as in vSystemCallEnter(), a frame on the main stack belongs to no task. */
+        if( ( ulLR & portEXC_RETURN_PROCESS_STACK_MASK ) == 0UL )
+        {
+            prvPortRejectSystemCall( pulSystemCallStack, portSVC_SYSTEM_CALL_EXIT, portSYSTEM_CALL_REJECTED_HANDLER_MODE );
+            return ulLR;
+        }
+
+        pxMpuSettings = portGET_CURRENT_MPU_SETTINGS();
 
         /* Checks:
          * 1. SVC is raised from the privileged code (i.e. application is not
@@ -1600,20 +1958,54 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
          *    this means that we previously entered a system call and the
          *    application is not attempting to exit without entering a system
          *    call.
-         */
-        if( ( ulSystemCallLocation >= ( uint32_t ) __privileged_functions_start__ ) &&
-            ( ulSystemCallLocation <= ( uint32_t ) __privileged_functions_end__ ) &&
-            ( pxMpuSettings->xSystemCallStackInfo.pulTaskStack != NULL ) )
+         *
+         * RP2350 fork: either failure is refused through vPortRejectedSystemCall(), see
+         * vSystemCallEnter(). */
+        if( ( ulSystemCallLocation < ( uint32_t ) __privileged_functions_start__ ) ||
+            ( ulSystemCallLocation > ( uint32_t ) __privileged_functions_end__ ) )
         {
+            prvPortRejectSystemCall( pulSystemCallStack, portSVC_SYSTEM_CALL_EXIT, portSYSTEM_CALL_REJECTED_ORIGIN );
+        }
+        else if( pxMpuSettings->xSystemCallStackInfo.pulTaskStack == NULL )
+        {
+            prvPortRejectSystemCall( pulSystemCallStack, portSVC_SYSTEM_CALL_EXIT, portSYSTEM_CALL_REJECTED_NOT_IN_SYSTEM_CALL );
+        }
+        else
+        {
+            /* RP2350 fork: a task a deleter has asked for does not go back to its caller. The frame
+             * the exit SVC stacked on the system call stack is pointed at prvPortParkTaskForDelete()
+             * instead, which then runs where the implementation ran -- privileged, on the system call
+             * stack and under its limit -- and deletes the task. Nothing is copied back, and the
+             * EXC_RETURN is the one this SVC was taken with, so the frame type on return is the one
+             * the hardware stacked. The flags are cleared as in vSystemCallEnter(): a deleter still
+             * waiting for the call to end may claim the task outright now, and the park and the
+             * claim settle between them who deletes it. */
+            if( __atomic_load_n( &( pxMpuSettings->ulDeletePending ), __ATOMIC_RELAXED ) != 0UL )
+            {
+                pxMpuSettings->ulTaskFlags &= ( ~( portTASK_IN_APP_SYSTEM_CALL_FLAG | portTASK_WAIT_ABORTABLE_FLAG ) );
+                pulSystemCallStack[ portOFFSET_TO_PC ] = ( uint32_t ) prvPortParkTaskForDelete;
+
+                return ulLR;
+            }
+
             pulTaskStack = pxMpuSettings->xSystemCallStackInfo.pulTaskStack;
 
             /* Hardware Saved Stack Frame Size upon Exception entry:
              * - No FPU: basic frame (R0-R3, R12, LR, PC, and xPSR) = 8 words.
              * - With FPU (lazy stacking): basic frame + S0–S15 + FPSCR + reserved word = 26 words.
-             */
+             *
+             * RP2350 fork: the size is the one the call was ENTERED with, not the one the exit SVC
+             * stacked. The two differ when a task without FP context calls an implementation that uses
+             * the FPU -- a single vpush in its prologue sets CONTROL.FPCA, and the exit SVC then stacks
+             * 26 words. Copying those back would put them 18 words below the frame the task entered
+             * with: 72 bytes of task stack per call, written by a handler, without a limit check. With
+             * the entry size the copy lands exactly where the entry frame was, which the hardware
+             * itself stacked under the task's PSPLIM, so no check is needed. The other way round
+             * cannot happen: a call entered with an extended frame starts its implementation with
+             * CONTROL.FPCA set, and only an exception return with a basic frame clears it. */
             #if ( ( configENABLE_FPU == 1 ) || ( configENABLE_MVE == 1 ) )
             {
-                if( ( ulLR & portEXC_RETURN_STACK_FRAME_TYPE_MASK ) == 0UL )
+                if( ( pxMpuSettings->ulTaskFlags & portSYSTEM_CALL_EXTENDED_FRAME_FLAG ) != 0UL )
                 {
                     /* Extended frame i.e. FPU in use. */
                     ulHardwareSavedExceptionFrameSize = 26;
@@ -1627,6 +2019,19 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
                 {
                     /* Standard frame i.e. FPU not in use. */
                     ulHardwareSavedExceptionFrameSize = 8;
+
+                    if( ( ulLR & portEXC_RETURN_STACK_FRAME_TYPE_MASK ) == 0UL )
+                    {
+                        /* Entered without FP context, left with it. The task has no FP state to get
+                         * back, so the implementation's is dropped: the lazy save the exit SVC armed is
+                         * cancelled before anything triggers it -- it would write into the system call
+                         * stack, possibly long after this task has left it -- and the return uses a
+                         * basic frame, which clears CONTROL.FPCA again. The implementation's
+                         * caller-saved FP registers stay in the register file, as after any function
+                         * call. */
+                        *( portFPCCR ) &= ~portFPCCR_LSPACT_MASK;
+                        ulLR |= portEXC_RETURN_STACK_FRAME_TYPE_MASK;
+                    }
                 }
             }
             #else /* if ( ( configENABLE_FPU == 1 ) || ( configENABLE_MVE == 1 ) ) */
@@ -1639,10 +2044,7 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
             pulTaskStack = pulTaskStack - ulHardwareSavedExceptionFrameSize;
 
             /* Copy the stack frame. */
-            for( i = 0; i < ulHardwareSavedExceptionFrameSize; i++ )
-            {
-                pulTaskStack[ i ] = pulSystemCallStack[ i ];
-            }
+            prvPortCopyFrame( pulTaskStack, pulSystemCallStack, ulHardwareSavedExceptionFrameSize );
 
             /* Use the pulTaskStack in thread mode. */
             __asm volatile ( "msr psp, %0" : : "r" ( pulTaskStack ) );
@@ -1675,6 +2077,7 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
             /* This is not NULL only for the duration of the system call. */
             pxMpuSettings->xSystemCallStackInfo.pulTaskStack = NULL;
+            pxMpuSettings->ulTaskFlags &= ( ~portTASK_IN_APP_SYSTEM_CALL_FLAG );
 
             /* Drop the privilege before returning to the thread mode. */
             __asm volatile (
@@ -1685,6 +2088,8 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
                 ::: "r0", "r1", "memory"
                 );
         }
+
+        return ulLR;
     }
 
 #endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
@@ -1706,6 +2111,53 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
     }
 
 #endif /* configENABLE_MPU == 1 */
+/*-----------------------------------------------------------*/
+
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+/* The size for creations made before the scheduler runs, when there is no calling task to hold it. */
+    PRIVILEGED_DATA static uint32_t ulPortPreSchedulerChildSystemCallStackWords = 0UL;
+
+/* The system call stack size, in words, for a task the calling task creates: its
+ * xMPU_SETTINGS::ulChildSystemCallStackWords, or before the scheduler runs the value set from
+ * main(), with 0 meaning configSYSTEM_CALL_STACK_SIZE. Called from pxPortInitialiseStack(), which runs
+ * synchronously in the creator's context -- the same reasoning as the lineage stamp in
+ * vPortStoreTaskMPUSettings(). */
+    static uint32_t prvPortChildSystemCallStackWords( void ) PRIVILEGED_FUNCTION;
+
+    static uint32_t prvPortChildSystemCallStackWords( void ) /* PRIVILEGED_FUNCTION */
+    {
+        uint32_t ulWords = ulPortPreSchedulerChildSystemCallStackWords;
+
+        if( xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED )
+        {
+            ulWords = xTaskGetMPUSettings( NULL )->ulChildSystemCallStackWords;
+        }
+
+        return ( ulWords != 0UL ) ? ulWords : ( uint32_t ) configSYSTEM_CALL_STACK_SIZE;
+    }
+
+    uint32_t ulPortSetChildSystemCallStackWords( uint32_t ulWords ) PRIVILEGED_FUNCTION;
+
+    uint32_t ulPortSetChildSystemCallStackWords( uint32_t ulWords ) /* PRIVILEGED_FUNCTION */
+    {
+        uint32_t * pulField = &ulPortPreSchedulerChildSystemCallStackWords;
+        uint32_t ulPrevious;
+
+        if( xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED )
+        {
+            pulField = &( xTaskGetMPUSettings( NULL )->ulChildSystemCallStackWords );
+        }
+
+        /* Only the calling task writes its own field and only it reads it, so neither a lock nor an
+         * atomic is needed: the task may migrate between the two lines, but it stays the same task. */
+        ulPrevious = *pulField;
+        *pulField = ulWords;
+
+        return ulPrevious;
+    }
+
+#endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 /*-----------------------------------------------------------*/
 
 #if ( configENABLE_MPU == 1 )
@@ -1798,15 +2250,65 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 
         #if ( configUSE_MPU_WRAPPERS_V1 == 0 )
         {
-            /* Ensure that the system call stack is double word aligned. */
-            xMPUSettings->xSystemCallStackInfo.pulSystemCallStack = &( xMPUSettings->xSystemCallStackInfo.ulSystemCallStackBuffer[ configSYSTEM_CALL_STACK_SIZE - 1 ] );
-            xMPUSettings->xSystemCallStackInfo.pulSystemCallStack = ( uint32_t * ) ( ( uint32_t ) ( xMPUSettings->xSystemCallStackInfo.pulSystemCallStack ) &
-                                                                                     ( uint32_t ) ( ~( portBYTE_ALIGNMENT_MASK ) ) );
+            /* RP2350 fork: the system call stack is allocated here, and only for a task that can
+             * actually raise a system call -- see xSYSTEM_CALL_STACK_INFO in portmacrocommon.h.
+             *
+             * "Only when it is still NULL" is not a micro-optimisation but required: this function is
+             * also called by vTaskAllocateMPURegions() for a task that already exists (tasks.c), with
+             * pxBottomOfStack NULL and this whole block running a second time. Allocating again there
+             * would leak the first run. A fresh TCB arrives zeroed (every prvInitialiseNewTask() path
+             * memsets it), so a NULL pointer here reliably means "not allocated yet".
+             *
+             * This function has no way to fail, so an allocation that comes back NULL leaves the task
+             * without a system call stack: ulSystemCallStackWords stays 0 and vSystemCallEnter()
+             * refuses every call rather than writing a frame through NULL. Whoever creates the task
+             * can tell from the pointer and delete it before it first runs, which is how a creation
+             * on an unprivileged task's behalf turns exhaustion into an error instead of a halt.
+             *
+             * A fresh run is filled with portSYSTEM_CALL_STACK_FILL_WORD, so that its high-water mark
+             * can be read at any time and is taken when it is released (vPortFreeSystemCallStack()).
+             * The fill byte repeats within the word, which is what lets memset() do it. */
+            xMPUSettings->xSystemCallStackInfo.ulSystemCallStackUnusedWordsAtFree = UINT32_MAX;
 
-            xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit = &( xMPUSettings->xSystemCallStackInfo.ulSystemCallStackBuffer[ 0 ] );
-            xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit = ( uint32_t * ) ( ( ( uint32_t ) ( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit ) +
-                                                                                            ( uint32_t ) ( portBYTE_ALIGNMENT - 1 ) ) &
-                                                                                          ( uint32_t ) ( ~( portBYTE_ALIGNMENT_MASK ) ) );
+            if( xRunPrivileged == pdFALSE )
+            {
+                if( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer == NULL )
+                {
+                    /* The size is the creator's choice (ulPortSetChildSystemCallStackWords()). */
+                    const uint32_t ulWords = prvPortChildSystemCallStackWords();
+
+                    xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer =
+                        ( uint32_t * ) pvPortMalloc( ( size_t ) ulWords * sizeof( uint32_t ) );
+
+                    if( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer != NULL )
+                    {
+                        xMPUSettings->xSystemCallStackInfo.ulSystemCallStackWords = ulWords;
+                        ( void ) memset( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer,
+                                         ( int ) ( portSYSTEM_CALL_STACK_FILL_WORD & 0xffUL ),
+                                         ( size_t ) ulWords * sizeof( uint32_t ) );
+                    }
+                }
+            }
+
+            if( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer != NULL )
+            {
+                /* Ensure that the system call stack is double word aligned. */
+                xMPUSettings->xSystemCallStackInfo.pulSystemCallStack =
+                    &( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer[ xMPUSettings->xSystemCallStackInfo.ulSystemCallStackWords - 1UL ] );
+                xMPUSettings->xSystemCallStackInfo.pulSystemCallStack = ( uint32_t * ) ( ( uint32_t ) ( xMPUSettings->xSystemCallStackInfo.pulSystemCallStack ) &
+                                                                                         ( uint32_t ) ( ~( portBYTE_ALIGNMENT_MASK ) ) );
+
+                xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit = &( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackBuffer[ 0 ] );
+                xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit = ( uint32_t * ) ( ( ( uint32_t ) ( xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit ) +
+                                                                                                ( uint32_t ) ( portBYTE_ALIGNMENT - 1 ) ) &
+                                                                                              ( uint32_t ) ( ~( portBYTE_ALIGNMENT_MASK ) ) );
+            }
+            else
+            {
+                /* A privileged task: no SVC path, so no stack and nothing to point at. */
+                xMPUSettings->xSystemCallStackInfo.pulSystemCallStack = NULL;
+                xMPUSettings->xSystemCallStackInfo.pulSystemCallStackLimit = NULL;
+            }
 
             /* This is not NULL only for the duration of a system call. */
             xMPUSettings->xSystemCallStackInfo.pulTaskStack = NULL;
@@ -1918,15 +2420,15 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
                 /* Notify the waiters of every lock the other core flagged. prvPortSyncNotify()
                  * expects to be entered holding that lock and leaves it released. The mask carries
                  * lock *numbers*, so there is no lock_core to filter on here — NULL wakes every
-                 * waiter on the lock, which is what this path did before filtering existed and is
-                 * the conservative choice: the SDK's callers all re-check under the lock. */
+                 * waiter on every list of the lock, the conservative choice: the SDK's callers all
+                 * re-check under the lock. */
                 while( ulMask != 0 )
                 {
                     uint32_t ulLockNum = ( uint32_t ) __builtin_ctz( ulMask );
                     spin_lock_t * pxSpinLock = spin_lock_instance( ulLockNum );
 
                     ulMask &= ~( 1u << ulLockNum );
-                    prvPortSyncNotify( pxSpinLock, ulLockNum, NULL, spin_lock_blocking( pxSpinLock ), pdTRUE );
+                    prvPortSyncNotify( pxSpinLock, ulLockNum, NULL, spin_lock_blocking( pxSpinLock ) );
                 }
             #endif /* configNUMBER_OF_CORES != 1 */
         }
@@ -2312,14 +2814,63 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress ) /* PRIVILEGED_FUNCTIO
 #endif /* if ( configNUMBER_OF_CORES > 1 ) */
 /*-----------------------------------------------------------*/
 
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+/* Return an unprivileged task's system call stack to the privileged heap. Reached from
+ * portCLEAN_UP_TCB(), i.e. as prvDeleteTCB()'s first action -- the one point at which the task is
+ * provably gone, long after it stopped executing. A privileged task has none and this is a no-op for
+ * it. Idempotent: the pointer is cleared, so a second call finds nothing.
+ *
+ * The declaration carries PRIVILEGED_FUNCTION, which portmacro.h cannot: it is parsed from
+ * portable.h, before mpu_wrappers.h has defined that macro. Unlike vPortCleanUpTCB() below -- whose
+ * override may live in unprivileged text -- this one is the port's own and belongs in privileged
+ * flash; mpu_text_report.cmake fails the link otherwise. */
+void vPortFreeSystemCallStack( void * pxTCB ) PRIVILEGED_FUNCTION;
+
+void vPortFreeSystemCallStack( void * pxTCB ) /* PRIVILEGED_FUNCTION */
+{
+    xMPU_SETTINGS * pxSettings = xTaskGetMPUSettings( ( TaskHandle_t ) pxTCB );
+    uint32_t ulUnused = 0UL;
+
+    if( pxSettings->xSystemCallStackInfo.pulSystemCallStackBuffer != NULL )
+    {
+        /* The high-water mark, kept in the TCB for the consumer's hook, which runs after this
+         * (portCLEAN_UP_TCB()). The run grows downwards from its top, so the words never reached
+         * are the ones from index 0 upwards. */
+        while( ( ulUnused < pxSettings->xSystemCallStackInfo.ulSystemCallStackWords ) &&
+               ( pxSettings->xSystemCallStackInfo.pulSystemCallStackBuffer[ ulUnused ] == portSYSTEM_CALL_STACK_FILL_WORD ) )
+        {
+            ulUnused++;
+        }
+
+        pxSettings->xSystemCallStackInfo.ulSystemCallStackUnusedWordsAtFree = ulUnused;
+
+        vPortFree( pxSettings->xSystemCallStackInfo.pulSystemCallStackBuffer );
+
+        pxSettings->xSystemCallStackInfo.pulSystemCallStackBuffer = NULL;
+        pxSettings->xSystemCallStackInfo.ulSystemCallStackWords = 0UL;
+        pxSettings->xSystemCallStackInfo.pulSystemCallStack = NULL;
+        pxSettings->xSystemCallStackInfo.pulSystemCallStackLimit = NULL;
+    }
+}
+/*-----------------------------------------------------------*/
+
+#endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
+
 #ifdef portCLEAN_UP_TCB_HOOK
 
-/* Weak default for the per-task cleanup hook declared in portmacro.h, so a consumer that does not
- * create restricted tasks links without providing one. An override need not sit in
+/* Weak default for the per-task cleanup hook declared in portmacro.h, so a consumer with nothing to
+ * release when a task dies links without providing one. An override need not sit in
  * privileged flash -- privileged code may execute the unprivileged text region. */
-__attribute__( ( weak ) ) void vPortCleanUpTCB( void * const * pvTlsPointers ) /* PRIVILEGED_FUNCTION */
+__attribute__( ( weak ) ) void vPortCleanUpTCB( void * pxTCB,
+                                                uint32_t ulSerial,
+                                                void * const * pvTlsPointers,
+                                                BaseType_t xPrivileged ) /* PRIVILEGED_FUNCTION */
 {
+    ( void ) pxTCB;
+    ( void ) ulSerial;
     ( void ) pvTlsPointers;
+    ( void ) xPrivileged;
 }
 /*-----------------------------------------------------------*/
 
@@ -2390,6 +2941,18 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
  * this port sees -- wrapping would take seven weeks of continuous task creation. */
     PRIVILEGED_DATA static uint32_t ulNextTaskSerial = 0;
 
+/* The source of xMPU_SETTINGS::ulRegionGeneration. Starts above 0, which no core's MPU is recorded as
+ * holding, and only counts up -- the same argument as for the serial above. */
+    PRIVILEGED_DATA static uint32_t ulNextRegionGeneration = 0;
+
+    #if ( ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) )
+
+/* Head of the list of every task's settings, see xMPU_SETTINGS::pxNextTaskSettings. Changed and
+ * walked only inside a critical section. */
+        PRIVILEGED_DATA static xMPU_SETTINGS * pxPortTaskSettingsList = NULL;
+
+    #endif
+
     void vPortStoreTaskMPUSettings( xMPU_SETTINGS * xMPUSettings,
                                     const struct xMEMORY_REGION * const xRegions,
                                     StackType_t * pxBottomOfStack,
@@ -2397,6 +2960,10 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
     {
         uint32_t ulRegionStartAddress, ulRegionEndAddress, ulRegionNumber;
         int32_t lIndex = 0;
+
+        /* RP2350 fork: the regions are encoded here first, checked, and only then stored -- see the
+         * end of the function. */
+        MPURegionSettings_t xNewRegions[ portTOTAL_NUM_REGIONS ];
 
         #if defined( __ARMCC_VERSION )
 
@@ -2409,6 +2976,12 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
             extern uint32_t __privileged_sram_start__[];
             extern uint32_t __privileged_sram_end__[];
         #endif /* defined( __ARMCC_VERSION ) */
+
+        /* RP2350 fork: the creation call encodes the stack region below; any later call keeps it. */
+        if( uxStackDepth == 0 )
+        {
+            xNewRegions[ 0 ] = xMPUSettings->xRegionsSettings[ 0 ];
+        }
 
         /* Setup MAIR0. */
         xMPUSettings->ulMAIR0 = ( ( portMPU_NORMAL_MEMORY_BUFFERABLE_CACHEABLE << portMPU_MAIR_ATTR0_POS ) & portMPU_MAIR_ATTR0_MASK );
@@ -2426,18 +2999,48 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
              * current TCB and the parent serial stays 0. The counter is atomic rather than guarded
              * by a critical section because that is all it needs: two cores may create tasks at the
              * same time, and the only requirement is that no two tasks get the same number. */
+            const xMPU_SETTINGS * pxParentSettings = NULL;
+
             xMPUSettings->ulTaskSerial = __atomic_add_fetch( &ulNextTaskSerial, 1UL, __ATOMIC_RELAXED );
+
+            #if ( configUSE_MPU_WRAPPERS_V1 == 0 )
+                xMPUSettings->ulDeletePending = 0UL;
+            #endif
 
             if( xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED )
             {
-                const xMPU_SETTINGS * pxParentSettings = xTaskGetMPUSettings( NULL );
+                pxParentSettings = xTaskGetMPUSettings( NULL );
+            }
 
-                xMPUSettings->ulParentSerial = ( pxParentSettings != NULL ) ? pxParentSettings->ulTaskSerial : 0UL;
-            }
-            else
+            xMPUSettings->ulParentSerial = ( pxParentSettings != NULL ) ? pxParentSettings->ulTaskSerial : 0UL;
+
+            #if ( ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) )
             {
-                xMPUSettings->ulParentSerial = 0UL;
+                /* The child starts with what its creator could reach. Here and not after the create
+                 * call returns: the task is not on a ready list yet, whereas on two cores it can be
+                 * running before xTaskCreate*() is back -- a grant after that is one the child may
+                 * already have needed. A privileged creator holds an empty list (the wrappers grant
+                 * only unprivileged tasks), so this adds nothing there. The wrapper still grants the
+                 * child its own index once the create returns.
+                 *
+                 * Copy and link share one critical section with every revocation
+                 * (vPortRevokeAccessToKernelObjectFromAllTasks()): a slot freed before it is gone
+                 * from the creator's list and so from the copy, one freed after it finds the child on
+                 * the list. Without the link the child would be in neither place the revocation looks
+                 * until its create wrapper stores it in the kernel object pool. */
+                taskENTER_CRITICAL();
+                {
+                    if( pxParentSettings != NULL )
+                    {
+                        ( void ) memcpy( xMPUSettings->ulAccessControlList, pxParentSettings->ulAccessControlList, sizeof( xMPUSettings->ulAccessControlList ) );
+                    }
+
+                    xMPUSettings->pxNextTaskSettings = pxPortTaskSettingsList;
+                    pxPortTaskSettingsList = xMPUSettings;
+                }
+                taskEXIT_CRITICAL();
             }
+            #endif
 
             ulRegionStartAddress = ( uint32_t ) pxBottomOfStack;
             ulRegionEndAddress = ( uint32_t ) pxBottomOfStack + ( uxStackDepth * ( configSTACK_DEPTH_TYPE ) sizeof( StackType_t ) ) - 1;
@@ -2454,8 +3057,8 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                   ( ulRegionEndAddress <= ( uint32_t ) __privileged_sram_end__ ) ) ||
                 ( prvStackIsCoveredByTaskRegion( xRegions, ulRegionStartAddress, ulRegionEndAddress ) != pdFALSE ) )
             {
-                xMPUSettings->xRegionsSettings[ 0 ].ulRBAR = 0;
-                xMPUSettings->xRegionsSettings[ 0 ].ulRLAR = 0;
+                xNewRegions[ 0 ].ulRBAR = 0;
+                xNewRegions[ 0 ].ulRLAR = 0;
             }
             else
             {
@@ -2463,12 +3066,12 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                 ulRegionStartAddress &= portMPU_RBAR_ADDRESS_MASK;
                 ulRegionEndAddress &= portMPU_RLAR_ADDRESS_MASK;
 
-                xMPUSettings->xRegionsSettings[ 0 ].ulRBAR = ( ulRegionStartAddress ) |
+                xNewRegions[ 0 ].ulRBAR = ( ulRegionStartAddress ) |
                                                              ( portMPU_REGION_NON_SHAREABLE ) |
                                                              ( portMPU_REGION_READ_WRITE ) |
                                                              ( portMPU_REGION_EXECUTE_NEVER );
 
-                xMPUSettings->xRegionsSettings[ 0 ].ulRLAR = ( ulRegionEndAddress ) |
+                xNewRegions[ 0 ].ulRLAR = ( ulRegionEndAddress ) |
                                                              ( portMPU_RLAR_ATTR_INDEX0 ) |
                                                              ( portMPU_RLAR_REGION_ENABLE );
             }
@@ -2490,27 +3093,27 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                 ulRegionEndAddress &= portMPU_RLAR_ADDRESS_MASK;
 
                 /* Start address. */
-                xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRBAR = ( ulRegionStartAddress ) |
+                xNewRegions[ ulRegionNumber ].ulRBAR = ( ulRegionStartAddress ) |
                                                                           ( portMPU_REGION_NON_SHAREABLE );
 
                 /* RO/RW. */
                 if( ( xRegions[ lIndex ].ulParameters & tskMPU_REGION_READ_ONLY ) != 0 )
                 {
-                    xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRBAR |= ( portMPU_REGION_READ_ONLY );
+                    xNewRegions[ ulRegionNumber ].ulRBAR |= ( portMPU_REGION_READ_ONLY );
                 }
                 else
                 {
-                    xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRBAR |= ( portMPU_REGION_READ_WRITE );
+                    xNewRegions[ ulRegionNumber ].ulRBAR |= ( portMPU_REGION_READ_WRITE );
                 }
 
                 /* XN. */
                 if( ( xRegions[ lIndex ].ulParameters & tskMPU_REGION_EXECUTE_NEVER ) != 0 )
                 {
-                    xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRBAR |= ( portMPU_REGION_EXECUTE_NEVER );
+                    xNewRegions[ ulRegionNumber ].ulRBAR |= ( portMPU_REGION_EXECUTE_NEVER );
                 }
 
                 /* End Address. */
-                xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRLAR = ( ulRegionEndAddress ) |
+                xNewRegions[ ulRegionNumber ].ulRLAR = ( ulRegionEndAddress ) |
                                                                           ( portMPU_RLAR_REGION_ENABLE );
 
                 /* PXN. */
@@ -2518,7 +3121,7 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                 {
                     if( ( xRegions[ lIndex ].ulParameters & tskMPU_REGION_PRIVILEGED_EXECUTE_NEVER ) != 0 )
                     {
-                        xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRLAR |= ( portMPU_RLAR_PRIVILEGED_EXECUTE_NEVER );
+                        xNewRegions[ ulRegionNumber ].ulRLAR |= ( portMPU_RLAR_PRIVILEGED_EXECUTE_NEVER );
                     }
                 }
                 #endif /* portARMV8M_MINOR_VERSION >= 1 */
@@ -2527,22 +3130,95 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                 if( ( xRegions[ lIndex ].ulParameters & tskMPU_REGION_DEVICE_MEMORY ) != 0 )
                 {
                     /* Attr1 in MAIR0 is configured as device memory. */
-                    xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRLAR |= portMPU_RLAR_ATTR_INDEX1;
+                    xNewRegions[ ulRegionNumber ].ulRLAR |= portMPU_RLAR_ATTR_INDEX1;
                 }
                 else
                 {
                     /* Attr0 in MAIR0 is configured as normal memory. */
-                    xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRLAR |= portMPU_RLAR_ATTR_INDEX0;
+                    xNewRegions[ ulRegionNumber ].ulRLAR |= portMPU_RLAR_ATTR_INDEX0;
                 }
             }
             else
             {
                 /* Invalidate the region. */
-                xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRBAR = 0UL;
-                xMPUSettings->xRegionsSettings[ ulRegionNumber ].ulRLAR = 0UL;
+                xNewRegions[ ulRegionNumber ].ulRBAR = 0UL;
+                xNewRegions[ ulRegionNumber ].ulRLAR = 0UL;
             }
 
             lIndex++;
+        }
+
+        /* RP2350 fork: three properties the isolation rests on, checked on every store and not as an
+         * assertion -- configASSERT() is empty in a release build. Each violation is a programming
+         * error of privileged code: a creation on an unprivileged task's behalf validates its regions
+         * before it gets here.
+         *
+         * 1. The settings lie in the privileged RAM region. They hold the regions, the privilege flag
+         *    and the lineage; anywhere else an unprivileged task may be able to write them.
+         * 2. No region of the task overlaps the privileged RAM region. An ARMv8-M MPU faults every
+         *    access to an address two enabled regions cover, privileged ones included, so while the
+         *    task ran, the kernel's own data would fault.
+         * 3. The stack region overlaps none of the task's configurable regions, for the same reason:
+         *    the first push of the task would fault. A creation leaves the stack region out where a
+         *    region covers the stack (prvStackIsCoveredByTaskRegion()); a later
+         *    vTaskAllocateMPURegions() keeps the stack region it has, and must not add one over it. */
+        {
+            const uint32_t ulPrivilegedStart = ( uint32_t ) __privileged_sram_start__;
+            const uint32_t ulPrivilegedEnd = ( uint32_t ) __privileged_sram_end__;
+            uint32_t ulFirst, ulLast;
+
+            if( ( ( uint32_t ) xMPUSettings < ulPrivilegedStart ) ||
+                ( ( ( uint32_t ) xMPUSettings + sizeof( xMPU_SETTINGS ) - 1UL ) > ulPrivilegedEnd ) )
+            {
+                panic( "MPU: task settings outside the privileged RAM region" );
+            }
+
+            for( ulRegionNumber = 0; ulRegionNumber < portTOTAL_NUM_REGIONS; ulRegionNumber++ )
+            {
+                if( ( xNewRegions[ ulRegionNumber ].ulRLAR & portMPU_RLAR_REGION_ENABLE ) == 0UL )
+                {
+                    continue;
+                }
+
+                ulFirst = portEXTRACT_FIRST_ADDRESS_FROM_RBAR( xNewRegions[ ulRegionNumber ].ulRBAR );
+                ulLast = portEXTRACT_LAST_ADDRESS_FROM_RLAR( xNewRegions[ ulRegionNumber ].ulRLAR );
+
+                if( ( ulFirst <= ulPrivilegedEnd ) && ( ulLast >= ulPrivilegedStart ) )
+                {
+                    panic( "MPU: task region overlaps the privileged RAM region" );
+                }
+
+                if( ( ulRegionNumber > 0UL ) &&
+                    ( ( xNewRegions[ 0 ].ulRLAR & portMPU_RLAR_REGION_ENABLE ) != 0UL ) &&
+                    ( ulFirst <= portEXTRACT_LAST_ADDRESS_FROM_RLAR( xNewRegions[ 0 ].ulRLAR ) ) &&
+                    ( ulLast >= portEXTRACT_FIRST_ADDRESS_FROM_RBAR( xNewRegions[ 0 ].ulRBAR ) ) )
+                {
+                    panic( "MPU: task region overlaps the task's stack region" );
+                }
+            }
+        }
+
+        /* RP2350 fork: store, then give the encoding a new generation, which is what makes a restore
+         * path program it (xMPU_SETTINGS::ulRegionGeneration). In the creation call the task is on no
+         * list yet and nothing reads the settings. A later call changes a task that may be switched in
+         * on either core meanwhile, and a restore path reading the pairs halfway through the copy would
+         * program a mixture of the old regions and the new. With the scheduler suspended no core
+         * switches tasks; a restore path that returns to a task running anyway programs the pairs only
+         * once the generation has changed, and the barrier orders the pairs before it. */
+        if( uxStackDepth > 0 )
+        {
+            ( void ) memcpy( xMPUSettings->xRegionsSettings, xNewRegions, sizeof( xNewRegions ) );
+            xMPUSettings->ulRegionGeneration = __atomic_add_fetch( &ulNextRegionGeneration, 1UL, __ATOMIC_RELAXED );
+        }
+        else
+        {
+            vTaskSuspendAll();
+            {
+                ( void ) memcpy( xMPUSettings->xRegionsSettings, xNewRegions, sizeof( xNewRegions ) );
+                __asm volatile ( "dmb" ::: "memory" );
+                xMPUSettings->ulRegionGeneration = __atomic_add_fetch( &ulNextRegionGeneration, 1UL, __ATOMIC_RELAXED );
+            }
+            ( void ) xTaskResumeAll();
         }
     }
 /*-----------------------------------------------------------*/
@@ -2620,6 +3296,17 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
 
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
 
+/* A buffer of length 0 is refused for an unprivileged task: ulBufferLength - 1 wraps to
+ * 0xFFFFFFFF, so the overflow test fails for any address above 0, and at address 0 nothing spans
+ * the resulting range. Upstream behaviour, kept. A caller that allows an empty transfer skips the
+ * check for it rather than asking about zero bytes.
+ *
+ * RP2350 fork: noinline, so that xPortIsAuthorizedToAccessBufferFromWrapper() below calls this one
+ * copy instead of carrying a second one of its own. */
+    BaseType_t xPortIsAuthorizedToAccessBuffer( const void * pvBuffer,
+                                                uint32_t ulBufferLength,
+                                                uint32_t ulAccessRequested ) __attribute__( ( noinline ) ) PRIVILEGED_FUNCTION;
+
     BaseType_t xPortIsAuthorizedToAccessBuffer( const void * pvBuffer,
                                                 uint32_t ulBufferLength,
                                                 uint32_t ulAccessRequested ) /* PRIVILEGED_FUNCTION */
@@ -2686,7 +3373,7 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                  * is not one of the task's own regions.
                  *
                  * The loop above walks xRegionsSettings[] only, i.e. the regions configured per
-                 * task. The four regions prvSetupMPU() programs globally are invisible to it, and
+                 * task. The regions prvSetupMPU() programs globally are invisible to it, and
                  * one of them -- portUNPRIVILEGED_FLASH_REGION -- is portMPU_REGION_READ_ONLY, so
                  * the MPU already lets an unprivileged task read every byte of it. Refusing a
                  * pointer into it here is therefore a false negative: the caller can memcpy the
@@ -2713,6 +3400,63 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
                     portIS_ADDRESS_WITHIN_RANGE( ulBufferEndAddress,
                                                  ( uint32_t ) __syscalls_flash_start__,
                                                  ( uint32_t ) __unprivileged_flash_end__ ) )
+                {
+                    xAccessGranted = pdTRUE;
+                }
+            }
+        }
+
+        return xAccessGranted;
+    }
+
+#endif /* #if ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
+/*-----------------------------------------------------------*/
+
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+    /* RP2350 fork: the buffer check the kernel's own MPU_<API>Impl wrappers use -- and nothing else.
+     * mpu_wrappers_v2_smp.c points their calls here by renaming xPortIsAuthorizedToAccessBuffer while
+     * the upstream file is compiled; every other caller keeps the strict check above.
+     *
+     * Why it exists: application system call code runs privileged on the calling task's system call
+     * stack and calls kernel APIs from there. Each MPU_<API>() builds its parameter block on that
+     * stack, and blocking or copying APIs take buffers in it as well. The system call stack lives in
+     * the TCB, i.e. in the privileged heap and in none of the task's regions, so for an unprivileged
+     * task the strict check refused it -- and xTaskNotifyWait() inside a file system call returned
+     * pdFAIL at once instead of blocking.
+     *
+     * Additionally granted: the calling task's own system call stack, and only while that task is
+     * inside an APPLICATION system call. During a kernel system call -- the only way an unprivileged
+     * task reaches an MPU_<API>Impl with pointers of its own choosing -- the flag is clear and the
+     * check is exactly the strict one, so a task cannot aim a kernel API at its own saved frames.
+     * The application system calls validate every task pointer with the strict check before handing
+     * it on (pico-frtos/docs/mpu-port.md, "The privileged heap"). */
+    BaseType_t xPortIsAuthorizedToAccessBufferFromWrapper( const void * pvBuffer,
+                                                           uint32_t ulBufferLength,
+                                                           uint32_t ulAccessRequested ) PRIVILEGED_FUNCTION;
+
+    BaseType_t xPortIsAuthorizedToAccessBufferFromWrapper( const void * pvBuffer,
+                                                           uint32_t ulBufferLength,
+                                                           uint32_t ulAccessRequested ) /* PRIVILEGED_FUNCTION */
+    {
+        BaseType_t xAccessGranted = xPortIsAuthorizedToAccessBuffer( pvBuffer, ulBufferLength, ulAccessRequested );
+
+        if( ( xAccessGranted == pdFALSE ) && ( xSchedulerRunning != pdFALSE ) && ( ulBufferLength > 0UL ) )
+        {
+            const xMPU_SETTINGS * xTaskMpuSettings = xTaskGetMPUSettings( NULL );
+
+            if( ( ( xTaskMpuSettings->ulTaskFlags & portTASK_IN_APP_SYSTEM_CALL_FLAG ) == portTASK_IN_APP_SYSTEM_CALL_FLAG ) &&
+                ( portADD_UINT32_WILL_OVERFLOW( ( ( uint32_t ) pvBuffer ), ( ulBufferLength - 1UL ) ) == pdFALSE ) )
+            {
+                const uint32_t ulStackStart = ( uint32_t ) xTaskMpuSettings->xSystemCallStackInfo.pulSystemCallStackBuffer;
+                const uint32_t ulStackEnd = ulStackStart + ( xTaskMpuSettings->xSystemCallStackInfo.ulSystemCallStackWords * ( uint32_t ) sizeof( uint32_t ) ) - 1UL;
+
+                /* A privileged task has no system call stack, and the range would then be a
+                 * one-element window at address 0 -- so the grant is skipped outright. It cannot be
+                 * reached anyway: the flag this branch tests is only set on the SVC path. */
+                if( ( xTaskMpuSettings->xSystemCallStackInfo.pulSystemCallStackBuffer != NULL ) &&
+                    portIS_ADDRESS_WITHIN_RANGE( ( uint32_t ) pvBuffer, ulStackStart, ulStackEnd ) &&
+                    portIS_ADDRESS_WITHIN_RANGE( ( ( uint32_t ) pvBuffer ) + ulBufferLength - 1UL, ulStackStart, ulStackEnd ) )
                 {
                     xAccessGranted = pdTRUE;
                 }
@@ -2822,7 +3566,13 @@ BaseType_t xPortIsInsideInterrupt( void )
 
         xTaskMpuSettings = xTaskGetMPUSettings( xInternalTaskHandle );
 
-        xTaskMpuSettings->ulAccessControlList[ ulAccessControlListEntryIndex ] |= ( 1U << ulAccessControlListEntryBit );
+        /* RP2350 fork: inside a critical section, like every other write to the list -- see
+         * vPortRevokeAccessToKernelObjectFromAllTasks(). */
+        taskENTER_CRITICAL();
+        {
+            xTaskMpuSettings->ulAccessControlList[ ulAccessControlListEntryIndex ] |= ( 1U << ulAccessControlListEntryBit );
+        }
+        taskEXIT_CRITICAL();
     }
 
 #endif /* #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) ) */
@@ -2841,10 +3591,438 @@ BaseType_t xPortIsInsideInterrupt( void )
 
         xTaskMpuSettings = xTaskGetMPUSettings( xInternalTaskHandle );
 
-        xTaskMpuSettings->ulAccessControlList[ ulAccessControlListEntryIndex ] &= ~( 1U << ulAccessControlListEntryBit );
+        taskENTER_CRITICAL();
+        {
+            xTaskMpuSettings->ulAccessControlList[ ulAccessControlListEntryIndex ] &= ~( 1U << ulAccessControlListEntryBit );
+        }
+        taskEXIT_CRITICAL();
     }
 
 #endif /* #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) ) */
+/*-----------------------------------------------------------*/
+
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) )
+
+/* See portmacrocommon.h, whose declaration cannot carry PRIVILEGED_FUNCTION yet (it is parsed before
+ * mpu_wrappers.h). The caller holds the critical section; taking it here as well keeps the list
+ * consistent should one ever call without, and nests at the cost of a counter. */
+    void vPortRevokeAccessToKernelObjectFromAllTasks( int32_t lInternalIndexOfKernelObject ) PRIVILEGED_FUNCTION;
+
+    void vPortRevokeAccessToKernelObjectFromAllTasks( int32_t lInternalIndexOfKernelObject ) /* PRIVILEGED_FUNCTION */
+    {
+        const uint32_t ulAccessControlListEntryIndex = ( ( uint32_t ) lInternalIndexOfKernelObject / portACL_ENTRY_SIZE_BITS );
+        const uint32_t ulAccessControlListEntryMask = ~( 1U << ( ( uint32_t ) lInternalIndexOfKernelObject % portACL_ENTRY_SIZE_BITS ) );
+        xMPU_SETTINGS * pxSettings;
+
+        taskENTER_CRITICAL();
+        {
+            for( pxSettings = pxPortTaskSettingsList; pxSettings != NULL; pxSettings = pxSettings->pxNextTaskSettings )
+            {
+                pxSettings->ulAccessControlList[ ulAccessControlListEntryIndex ] &= ulAccessControlListEntryMask;
+            }
+        }
+        taskEXIT_CRITICAL();
+    }
+/*-----------------------------------------------------------*/
+
+/* taskENTER_CRITICAL_FROM_ISR() / taskEXIT_CRITICAL_FROM_ISR() for a caller that may be a task.
+ *
+ * The ISR-lock-only critical section is what the lists below need (see vPortUnlinkTaskSettings()),
+ * but vTaskEnterCriticalFromISR() reads the core number *before* it raises BASEPRI. An ISR cannot
+ * change cores in between; a task can. Switched out there, it resumes on the other core with the
+ * first core's number, takes the ISR lock and the nesting count in that core's name, and its exit --
+ * which reads the number again, correctly -- releases nothing: the ISR lock stays held, owned by a
+ * core that does not know it, and the next full critical section on either core deadlocks against
+ * the task lock. Raising BASEPRI first keeps the caller on its core from the read to the exit, and
+ * the kernel keeps all of the lock and nesting bookkeeping. In an ISR the outer mask is a no-op.
+ *
+ * The outer mask is restored separately rather than handed to the exit, because the exit restores
+ * nothing while the scheduler is not running. */
+    static portFORCE_INLINE UBaseType_t prvPortEnterIsrLockCritical( UBaseType_t * puxInnerStatus )
+    {
+        const UBaseType_t uxOuterStatus = portSET_INTERRUPT_MASK_FROM_ISR();
+
+        *puxInnerStatus = taskENTER_CRITICAL_FROM_ISR();
+
+        return uxOuterStatus;
+    }
+
+    static portFORCE_INLINE void prvPortExitIsrLockCritical( UBaseType_t uxOuterStatus,
+                                                             UBaseType_t uxInnerStatus )
+    {
+        taskEXIT_CRITICAL_FROM_ISR( uxInnerStatus );
+        portCLEAR_INTERRUPT_MASK_FROM_ISR( uxOuterStatus );
+    }
+/*-----------------------------------------------------------*/
+
+    #ifdef configPICO_ADDRESS_WAIT_NOTIFY_INDEX
+
+/* Head of the list of the tasks with an address recorded, see xMPU_SETTINGS::pxNextAddressWaiter.
+ * Changed only inside a critical section; uxPortAddressWake() also reads it without one, for its
+ * empty-list test. */
+        PRIVILEGED_DATA static xMPU_SETTINGS * volatile pxPortAddressWaiters = NULL;
+
+/* Count pxCounter up or down by one, never below 0, and publish the result to its mirror. Inside a
+ * critical section that holds the ISR lock -- every caller does, so the read-modify-write is one. */
+        static void prvPortAddressWaitCount( PortAddressWaitCounter_t * pxCounter,
+                                             BaseType_t xUp ) PRIVILEGED_FUNCTION;
+
+        static void prvPortAddressWaitCount( PortAddressWaitCounter_t * pxCounter,
+                                             BaseType_t xUp ) /* PRIVILEGED_FUNCTION */
+        {
+            if( pxCounter != NULL )
+            {
+                if( xUp != pdFALSE )
+                {
+                    pxCounter->ulCount++;
+                }
+                else if( pxCounter->ulCount > 0UL )
+                {
+                    pxCounter->ulCount--;
+                }
+
+                if( pxCounter->pulMirror != NULL )
+                {
+                    *( pxCounter->pulMirror ) = pxCounter->ulCount;
+                }
+            }
+        }
+
+/* Take pxSettings off the waiter list if it is on it, and count it out. Inside a critical section
+ * only. */
+        static void prvPortAddressWaiterUnlink( xMPU_SETTINGS * pxSettings ) PRIVILEGED_FUNCTION;
+
+        static void prvPortAddressWaiterUnlink( xMPU_SETTINGS * pxSettings ) /* PRIVILEGED_FUNCTION */
+        {
+            xMPU_SETTINGS * volatile * ppxLink;
+
+            if( pxSettings->pvAddressWait != NULL )
+            {
+                for( ppxLink = &pxPortAddressWaiters; *ppxLink != NULL; ppxLink = &( ( *ppxLink )->pxNextAddressWaiter ) )
+                {
+                    if( *ppxLink == pxSettings )
+                    {
+                        *ppxLink = pxSettings->pxNextAddressWaiter;
+                        break;
+                    }
+                }
+
+                pxSettings->pvAddressWait = NULL;
+                prvPortAddressWaitCount( pxSettings->pxAddressWaitCounter, pdFALSE );
+                pxSettings->pxAddressWaitCounter = NULL;
+            }
+        }
+
+    #endif /* configPICO_ADDRESS_WAIT_NOTIFY_INDEX */
+/*-----------------------------------------------------------*/
+
+/* Reached from portCLEAN_UP_TCB(), i.e. as prvDeleteTCB()'s first action, right before the TCB --
+ * and the list nodes inside it -- are freed.
+ *
+ * Only the ISR lock, not the task lock. Every other user of the list -- the link in
+ * vPortStoreTaskMPUSettings(), the walk in vPortRevokeAccessToKernelObjectFromAllTasks() -- runs in
+ * a full critical section and so holds the ISR lock as well, which is all the exclusion needs. The
+ * task lock is what vTaskSuspendAll() holds for the whole suspension on SMP, and this runs in the
+ * idle task for every task that deleted itself: taking it here would make each cleanup win that lock
+ * a second time against a creator that suspends the scheduler around every create, and the idle
+ * task falls behind a loop that spawns short-lived tasks, with their stacks still allocated. */
+    void vPortUnlinkTaskSettings( void * pxTCB ) PRIVILEGED_FUNCTION;
+
+    void vPortUnlinkTaskSettings( void * pxTCB ) /* PRIVILEGED_FUNCTION */
+    {
+        xMPU_SETTINGS * const pxSettings = xTaskGetMPUSettings( ( TaskHandle_t ) pxTCB );
+        xMPU_SETTINGS ** ppxLink;
+        UBaseType_t uxOuterStatus;
+        UBaseType_t uxInnerStatus;
+
+        uxOuterStatus = prvPortEnterIsrLockCritical( &uxInnerStatus );
+        {
+            for( ppxLink = &pxPortTaskSettingsList; *ppxLink != NULL; ppxLink = &( ( *ppxLink )->pxNextTaskSettings ) )
+            {
+                if( *ppxLink == pxSettings )
+                {
+                    *ppxLink = pxSettings->pxNextTaskSettings;
+                    break;
+                }
+            }
+
+            #ifdef configPICO_ADDRESS_WAIT_NOTIFY_INDEX
+            {
+                /* A task deleted in an address wait, or after a prepare its compare made moot. */
+                prvPortAddressWaiterUnlink( pxSettings );
+            }
+            #endif
+        }
+        prvPortExitIsrLockCritical( uxOuterStatus, uxInnerStatus );
+    }
+/*-----------------------------------------------------------*/
+
+    #ifdef configPICO_ADDRESS_WAIT_NOTIFY_INDEX
+
+        #if ( configUSE_TASK_NOTIFICATIONS != 1 )
+            #error "configPICO_ADDRESS_WAIT_NOTIFY_INDEX requires configUSE_TASK_NOTIFICATIONS"
+        #endif
+
+        #if ( configPICO_ADDRESS_WAIT_NOTIFY_INDEX >= configTASK_NOTIFICATION_ARRAY_ENTRIES )
+            #error "configPICO_ADDRESS_WAIT_NOTIFY_INDEX is outside configTASK_NOTIFICATION_ARRAY_ENTRIES"
+        #endif
+
+/* Not shared with the pico_sync interop: a pico_sync waiter that timed out with its node taken waits
+ * for exactly the one notification that is on its way (prvPortSyncWait()), and a wake from here
+ * would end that wait early and leave the real one to end a later wait. */
+        #if ( configSUPPORT_PICO_SYNC_INTEROP == 1 ) && ( configPICO_ADDRESS_WAIT_NOTIFY_INDEX == configPICO_SYNC_NOTIFY_INDEX )
+            #error "configPICO_ADDRESS_WAIT_NOTIFY_INDEX must differ from configPICO_SYNC_NOTIFY_INDEX"
+        #endif
+
+/* The TCB that holds pxSettings. xMPU_SETTINGS is the TCB's second member, right after the top of
+ * stack pointer -- tasks.c requires it, and the context switch code reads it at that offset too. */
+        static inline TaskHandle_t prvPortTaskOfSettings( xMPU_SETTINGS * pxSettings )
+        {
+            return ( TaskHandle_t ) ( ( uint8_t * ) pxSettings - sizeof( StackType_t * ) );
+        }
+/*-----------------------------------------------------------*/
+
+/* See portmacrocommon.h for the protocol. The notification is cleared and the address published in
+ * one critical section, which every wake walk excludes: a walk before it finds no address and
+ * happened before the caller's load, one after it leaves a notification that this clear can no
+ * longer take away. The barrier at the end orders the list entry before the caller's load, for the
+ * wake that tests the list head without the critical section. */
+        void vPortAddressWaitPrepare( const void * pvAddress,
+                                      PortAddressWaitCounter_t * pxCounter ) PRIVILEGED_FUNCTION;
+
+        void vPortAddressWaitPrepare( const void * pvAddress,
+                                      PortAddressWaitCounter_t * pxCounter ) /* PRIVILEGED_FUNCTION */
+        {
+            xMPU_SETTINGS * const pxSettings = xTaskGetMPUSettings( NULL );
+
+            taskENTER_CRITICAL();
+            {
+                ( void ) ulTaskNotifyValueClearIndexed( NULL, configPICO_ADDRESS_WAIT_NOTIFY_INDEX, ~0UL );
+
+                if( pxSettings->pvAddressWait == NULL )
+                {
+                    pxSettings->pxNextAddressWaiter = pxPortAddressWaiters;
+                    pxPortAddressWaiters = pxSettings;
+                }
+                else
+                {
+                    /* A prepare its compare made moot: that wait is over, and so is its count. */
+                    prvPortAddressWaitCount( pxSettings->pxAddressWaitCounter, pdFALSE );
+                }
+
+                pxSettings->pvAddressWait = pvAddress;
+                pxSettings->pxAddressWaitCounter = pxCounter;
+
+                /* Before the barrier, like the list entry: a reader of the count that stores its value
+                 * first and finds 0 then woke before the caller's load of the value. */
+                prvPortAddressWaitCount( pxCounter, pdTRUE );
+                __asm volatile ( "dmb" ::: "memory" );
+            }
+            taskEXIT_CRITICAL();
+        }
+/*-----------------------------------------------------------*/
+
+/* A notification left over by a walk that read the address just before it is cleared here ends the
+ * task's next block early, unless the prepare before it clears it first -- which it does. */
+        BaseType_t xPortAddressWaitBlock( TickType_t xTicksToWait ) PRIVILEGED_FUNCTION;
+
+        BaseType_t xPortAddressWaitBlock( TickType_t xTicksToWait ) /* PRIVILEGED_FUNCTION */
+        {
+            xMPU_SETTINGS * const pxSettings = xTaskGetMPUSettings( NULL );
+            UBaseType_t uxOuterStatus;
+            UBaseType_t uxInnerStatus;
+            uint32_t ulNotified;
+
+            ulNotified = ulTaskNotifyTakeIndexed( configPICO_ADDRESS_WAIT_NOTIFY_INDEX, pdTRUE, xTicksToWait );
+
+            uxOuterStatus = prvPortEnterIsrLockCritical( &uxInnerStatus );
+            {
+                prvPortAddressWaiterUnlink( pxSettings );
+            }
+            prvPortExitIsrLockCritical( uxOuterStatus, uxInnerStatus );
+
+            return ( ulNotified != 0UL ) ? pdTRUE : pdFALSE;
+        }
+/*-----------------------------------------------------------*/
+
+/* The walk covers the waiter list only, whose nodes lie in the tasks' settings, never on a stack. An
+ * empty list ends the wake before the critical section: the barrier orders the caller's store of the
+ * value before the load of the head (portmacrocommon.h has the argument). The critical section is the
+ * one vPortUnlinkTaskSettings() takes before the TCB is freed, so a task found here is alive until
+ * its notification is delivered -- and delivered with the lock held, through the FromISR variant for
+ * the reason prvPortSyncNotify() gives: its critical section nests the ISR lock and never takes the
+ * task lock.
+ *
+ * A task claimed for deletion is skipped. vTaskDelete() takes a task off its lists without resetting
+ * its notification state, and a notify between that and portCLEAN_UP_TCB() would put a task that
+ * still reads "waiting" back onto a ready list. Every delete goes through the claim in
+ * mpu_wrappers_v2_smp.c, which marks the task CLAIMED inside this lock's critical section first. */
+        UBaseType_t uxPortAddressWake( const void * pvAddress ) PRIVILEGED_FUNCTION;
+
+        UBaseType_t uxPortAddressWake( const void * pvAddress ) /* PRIVILEGED_FUNCTION */
+        {
+            BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+            UBaseType_t uxOuterStatus;
+            UBaseType_t uxInnerStatus;
+            UBaseType_t uxWoken = 0;
+            xMPU_SETTINGS * pxSettings;
+
+            __asm volatile ( "dmb" ::: "memory" );
+
+            if( pxPortAddressWaiters == NULL )
+            {
+                return 0;
+            }
+
+            uxOuterStatus = prvPortEnterIsrLockCritical( &uxInnerStatus );
+            {
+                for( pxSettings = pxPortAddressWaiters; pxSettings != NULL; pxSettings = pxSettings->pxNextAddressWaiter )
+                {
+                    if( ( pxSettings->pvAddressWait == pvAddress ) &&
+                        ( pxSettings->ulDeletePending != portTASK_DELETE_CLAIMED ) )
+                    {
+                        vTaskNotifyGiveIndexedFromISR( prvPortTaskOfSettings( pxSettings ), configPICO_ADDRESS_WAIT_NOTIFY_INDEX,
+                                                       &xHigherPriorityTaskWoken );
+                        uxWoken++;
+                    }
+                }
+            }
+            prvPortExitIsrLockCritical( uxOuterStatus, uxInnerStatus );
+
+            portYIELD_FROM_ISR( xHigherPriorityTaskWoken );
+
+            return uxWoken;
+        }
+/*-----------------------------------------------------------*/
+
+    #endif /* configPICO_ADDRESS_WAIT_NOTIFY_INDEX */
+
+/* See portmacrocommon.h. The same critical section as every other user of the list, so a task in its
+ * creation call is counted and one whose control block is about to be freed is either counted or
+ * already gone. */
+    UBaseType_t uxPortCountChildren( uint32_t ulParentSerial ) PRIVILEGED_FUNCTION;
+
+    UBaseType_t uxPortCountChildren( uint32_t ulParentSerial ) /* PRIVILEGED_FUNCTION */
+    {
+        const xMPU_SETTINGS * pxSettings;
+        UBaseType_t uxCount = 0;
+
+        taskENTER_CRITICAL();
+        {
+            for( pxSettings = pxPortTaskSettingsList; pxSettings != NULL; pxSettings = pxSettings->pxNextTaskSettings )
+            {
+                if( pxSettings->ulParentSerial == ulParentSerial )
+                {
+                    uxCount++;
+                }
+            }
+        }
+        taskEXIT_CRITICAL();
+
+        return uxCount;
+    }
+/*-----------------------------------------------------------*/
+
+/* See portmacrocommon.h. The same critical section as uxPortCountChildren() and every list write. */
+    void vPortReparentChildren( uint32_t ulFromSerial,
+                                uint32_t ulToSerial ) PRIVILEGED_FUNCTION;
+
+    void vPortReparentChildren( uint32_t ulFromSerial,
+                                uint32_t ulToSerial ) /* PRIVILEGED_FUNCTION */
+    {
+        xMPU_SETTINGS * pxSettings;
+
+        if( ulFromSerial == 0UL )
+        {
+            return;
+        }
+
+        taskENTER_CRITICAL();
+        {
+            for( pxSettings = pxPortTaskSettingsList; pxSettings != NULL; pxSettings = pxSettings->pxNextTaskSettings )
+            {
+                if( pxSettings->ulParentSerial == ulFromSerial )
+                {
+                    pxSettings->ulParentSerial = ulToSerial;
+                }
+            }
+        }
+        taskEXIT_CRITICAL();
+    }
+/*-----------------------------------------------------------*/
+
+#endif /* #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) && ( configENABLE_ACCESS_CONTROL_LIST == 1 ) ) */
+/*-----------------------------------------------------------*/
+
+#if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
+
+/* See portmacrocommon.h. The claim calls this inside its critical section for a task it has just
+ * marked PENDING and not claimed, so the task is alive until the notifications are delivered -- the
+ * same guarantee uxPortAddressWake() rests on -- and both go through the FromISR variant for the
+ * reason prvPortSyncNotify() gives.
+ *
+ * The pico_sync one can stand in for the notification a waiter that timed out with its node taken
+ * collects (prvPortSyncWait()), and the real one then ends a later wait early. That is a spurious
+ * return, which every SDK primitive re-checks for, on a task that is on its way out. */
+    void vPortTaskDeleteKick( TaskHandle_t xTask ) PRIVILEGED_FUNCTION;
+
+    void vPortTaskDeleteKick( TaskHandle_t xTask ) /* PRIVILEGED_FUNCTION */
+    {
+        #if ( ( configENABLE_ACCESS_CONTROL_LIST == 1 ) && defined( configPICO_ADDRESS_WAIT_NOTIFY_INDEX ) )
+        {
+            if( xTaskGetMPUSettings( xTask )->pvAddressWait != NULL )
+            {
+                vTaskNotifyGiveIndexedFromISR( xTask, configPICO_ADDRESS_WAIT_NOTIFY_INDEX, NULL );
+            }
+        }
+        #endif
+
+        #if ( configSUPPORT_PICO_SYNC_INTEROP == 1 )
+        {
+            vTaskNotifyGiveIndexedFromISR( xTask, configPICO_SYNC_NOTIFY_INDEX, NULL );
+        }
+        #endif
+    }
+/*-----------------------------------------------------------*/
+
+    BaseType_t xPortTaskDeletePending( void ) PRIVILEGED_FUNCTION;
+
+    BaseType_t xPortTaskDeletePending( void ) /* PRIVILEGED_FUNCTION */
+    {
+        return ( __atomic_load_n( &( xTaskGetMPUSettings( NULL )->ulDeletePending ), __ATOMIC_RELAXED ) != 0UL ) ? pdTRUE : pdFALSE;
+    }
+/*-----------------------------------------------------------*/
+
+/* See portmacrocommon.h. ulTaskFlags is written by its own task only -- here in thread mode, in
+ * vSystemCallEnter() and ulSystemCallExit() from its own SVCs -- so the read-modify-write cannot lose
+ * an update; the deleter on the other core only reads it. */
+    BaseType_t xPortTaskEnterAbortableWait( void ) PRIVILEGED_FUNCTION;
+
+    BaseType_t xPortTaskEnterAbortableWait( void ) /* PRIVILEGED_FUNCTION */
+    {
+        xMPU_SETTINGS * const pxSettings = xTaskGetMPUSettings( NULL );
+
+        pxSettings->ulTaskFlags |= portTASK_WAIT_ABORTABLE_FLAG;
+        __atomic_thread_fence( __ATOMIC_SEQ_CST );
+
+        if( __atomic_load_n( &( pxSettings->ulDeletePending ), __ATOMIC_RELAXED ) != 0UL )
+        {
+            pxSettings->ulTaskFlags &= ( ~portTASK_WAIT_ABORTABLE_FLAG );
+            return pdFALSE;
+        }
+
+        return pdTRUE;
+    }
+/*-----------------------------------------------------------*/
+
+    void vPortTaskLeaveAbortableWait( void ) PRIVILEGED_FUNCTION;
+
+    void vPortTaskLeaveAbortableWait( void ) /* PRIVILEGED_FUNCTION */
+    {
+        xTaskGetMPUSettings( NULL )->ulTaskFlags &= ( ~portTASK_WAIT_ABORTABLE_FLAG );
+    }
+
+#endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 /*-----------------------------------------------------------*/
 
 #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) )
@@ -2876,6 +4054,19 @@ BaseType_t xPortIsInsideInterrupt( void )
                 {
                     xAccessGranted = pdTRUE;
                 }
+                else if( ( xTaskMpuSettings->ulTaskFlags & portTASK_IN_APP_SYSTEM_CALL_FLAG ) == portTASK_IN_APP_SYSTEM_CALL_FLAG )
+                {
+                    /* RP2350 fork: framework code inside an APPLICATION system call. It runs
+                     * privileged on the caller's behalf and uses kernel objects of its own -- a
+                     * driver task it notifies, a queue it posts to -- which the caller's list has no
+                     * reason to hold, and should not. The handle comes from that code, not from the
+                     * task; an application system call that takes a handle from its caller checks it
+                     * itself (pico_frtos_task_delete_child(), pico_frtos_stream_buffer_delete()).
+                     * During a KERNEL system call the flag is clear, so the list below decides
+                     * exactly where an unprivileged task picks the handle. Same split as
+                     * xPortIsAuthorizedToAccessBufferFromWrapper(). */
+                    xAccessGranted = pdTRUE;
+                }
                 else
                 {
                     if( ( xTaskMpuSettings->ulAccessControlList[ ulAccessControlListEntryIndex ] & ( 1U << ulAccessControlListEntryBit ) ) != 0 )
@@ -2904,23 +4095,46 @@ BaseType_t xPortIsInsideInterrupt( void )
 #endif /* #if ( ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) ) */
 /*-----------------------------------------------------------*/
 #if ( configSUPPORT_PICO_SYNC_INTEROP == 1 ) || ( configSUPPORT_PICO_TIME_INTEROP == 1 )
+/* Whole ticks until t, rounded up. Clamped to portMAX_DELAY - 1: portMAX_DELAY itself means "no
+ * timeout" to the kernel, and a wider value would be cut to its low bits. A clamped wait ends
+ * before t, which both callers tolerate: the timed lock reports "not reached" to an SDK loop that
+ * re-checks the deadline, and the SDK busy-waits whatever a sleep leaves of it. */
     static TickType_t prvGetTicksToWaitBefore( absolute_time_t t )
     {
-        int64_t xDelay = absolute_time_diff_us( get_absolute_time(), t );
+        const int64_t xDelay = absolute_time_diff_us( get_absolute_time(), t );
         const uint32_t ulTickPeriod = 1000000 / configTICK_RATE_HZ;
+        uint64_t ullTicks;
 
-        xDelay += ulTickPeriod - 1;
-
-        if( xDelay >= ulTickPeriod )
+        if( xDelay <= 0 )
         {
-            return xDelay / ulTickPeriod;
+            return 0;
         }
 
-        return 0;
+        ullTicks = ( ( ( uint64_t ) xDelay - 1U ) / ulTickPeriod ) + 1U;
+
+        if( ullTicks >= ( uint64_t ) portMAX_DELAY )
+        {
+            return portMAX_DELAY - 1U;
+        }
+
+        return ( TickType_t ) ullTicks;
     }
 #endif /* if ( configSUPPORT_PICO_SYNC_INTEROP == 1 ) || ( configSUPPORT_PICO_TIME_INTEROP == 1 ) */
 
 #if ( configSUPPORT_PICO_SYNC_INTEROP == 1 )
+
+/* DIVERGENCE from the plain port: a task's owner id is its serial, not its TCB address. Two reasons:
+ * A TCB address is reused as soon as the task is deleted and its memory freed, so a task that dies
+ * holding a recursive lock leaves an owner id behind that the next task allocated at the same address
+ * will recognise as its own -- it then re-enters that lock and may release it. The serial is never 
+ * reused (see ulNextTaskSerial). And the id is handed to unprivileged code through the 
+ * pico_frtos_lock_owner_id() system call.
+ *
+ * Bit 31 keeps the two id spaces apart: serials count up from 1, and so do the substitutes below
+ * (core number before the scheduler, core + exception * 2 in handler mode), which top out far below
+ * it. LOCK_INVALID_OWNER_ID is all ones and would take 2^31 task creations to reach. */
+    #define portLOCK_OWNER_ID_TASK_BIT    ( 0x80000000UL )
+
     uint32_t ulPortLockGetCurrentOwnerId()
     {
         if( portIS_FREE_RTOS_CORE() )
@@ -2929,50 +4143,87 @@ BaseType_t xPortIsInsideInterrupt( void )
 
             if( !exception )
             {
-                return ( uintptr_t ) xTaskGetCurrentTaskHandle();
+                return xTaskGetMPUSettings( NULL )->ulTaskSerial | portLOCK_OWNER_ID_TASK_BIT;
             }
 
-            /* Note: since ROM as at 0x00000000, these can't be confused with
-             * valid task handles (pointers) in RAM */
+            /* Bit 31 clear, so these can't be confused with a task's id (see above) */
             /* We make all exception handler/core combinations distinct owners */
             return get_core_num() + exception * 2;
         }
 
-        /* Note: since ROM as at 0x00000000, this can't be confused with
-         * valid task handles (pointers) in RAM */
+        /* Bit 31 clear, so this can't be confused with a task's id (see above) */
         return get_core_num();
     }
 
-/* Link this task into the wait list of ulLockNum. Called with that spin lock held, so the
- * enqueue is atomic with respect to the caller's condition check and to any notify. */
-    static inline void prvPortSyncEnqueue( uint32_t ulLockNum,
+/* The list of spin lock ulLockNum that the primitive pxLockCore waits and notifies on. The address is
+ * only hashed, never dereferenced: a Fibonacci multiply mixes the low address bits, in which
+ * neighbouring primitives differ, into bits 16 and up. */
+    static inline uint32_t prvPortSyncListIndex( uint32_t ulLockNum,
+                                                 const struct lock_core * pxLockCore )
+    {
+        const uint32_t ulHash = ( ( uint32_t ) ( uintptr_t ) pxLockCore * 0x9E3779B1UL ) >> 16;
+
+        return ( ulLockNum * configPICO_SYNC_WAIT_LISTS_PER_LOCK ) +
+               ( ulHash % configPICO_SYNC_WAIT_LISTS_PER_LOCK );
+    }
+
+/* Link this task into wait list ulList. Called with the list's spin lock held, so the enqueue is
+ * atomic with respect to the caller's condition check and to any notify. */
+    static inline void prvPortSyncEnqueue( uint32_t ulList,
                                            PortSyncWaiter_t * pxWaiter,
                                            const struct lock_core * pxLockCore )
     {
         pxWaiter->xTask = xTaskGetCurrentTaskHandle();
         pxWaiter->pxLockCore = pxLockCore;
-        pxWaiter->pxNext = pxPortSyncWaitLists[ ulLockNum ];
-        pxPortSyncWaitLists[ ulLockNum ] = pxWaiter;
+        pxWaiter->pxNext = pxPortSyncWaitLists[ ulList ];
+        pxPortSyncWaitLists[ ulList ] = pxWaiter;
     }
 
 /* Remove this task's node again, if a notify has not already taken it. Called with the spin lock
  * held. Must run before the waiter returns: the node is stack-allocated, and leaving it linked
- * would expose a notifier to a dead frame. */
-    static inline void prvPortSyncDequeue( uint32_t ulLockNum,
-                                           PortSyncWaiter_t * pxWaiter )
+ * would expose a notifier to a dead frame. Returns pdFALSE if a notifier had taken it, i.e. a
+ * notification for this node is committed, if not yet delivered. */
+    static inline BaseType_t prvPortSyncDequeue( uint32_t ulList,
+                                                 PortSyncWaiter_t * pxWaiter )
     {
-        PortSyncWaiter_t ** ppxLink = &pxPortSyncWaitLists[ ulLockNum ];
+        PortSyncWaiter_t ** ppxLink = &pxPortSyncWaitLists[ ulList ];
 
         while( *ppxLink != NULL )
         {
             if( *ppxLink == pxWaiter )
             {
                 *ppxLink = pxWaiter->pxNext;
-                break;
+                return pdTRUE;
             }
 
             ppxLink = &( ( *ppxLink )->pxNext );
         }
+
+        return pdFALSE;
+    }
+
+/* Mask PendSV, and with it every context switch on this core, without touching any interrupt above
+ * the kernel's own priority: portMIN_INTERRUPT_PRIORITY is the level PendSV and SysTick run at.
+ * BASEPRI_MAX only ever raises the mask, so an ISR or a caller that already masks more keeps its
+ * level. The output is early-clobber so it cannot share a register with the input -- the trap
+ * described at the inline mask helpers in portmacro.h. */
+    static inline uint32_t prvPortSyncMaskPreemption( void )
+    {
+        uint32_t ulOriginal;
+
+        __asm volatile (
+            "   mrs %0, basepri         \n"
+            "   msr basepri_max, %1     \n"
+            "   isb                     \n"
+            : "=&r" ( ulOriginal ) : "r" ( portMIN_INTERRUPT_PRIORITY ) : "memory"
+            );
+
+        return ulOriginal;
+    }
+
+    static inline void prvPortSyncRestorePreemption( uint32_t ulOriginal )
+    {
+        __asm volatile ( "msr basepri, %0" ::"r" ( ulOriginal ) : "memory" );
     }
 
 /**
@@ -2985,27 +4236,49 @@ BaseType_t xPortIsInsideInterrupt( void )
  * handle is copied, the notifier never dereferences the node again, so the woken task is free to
  * return and reclaim its frame.
  *
- * Only waiters whose pxLockCore matches are taken; foreign waiters that merely share the striped spin
- * lock stay linked and asleep (see the note on PortSyncWaiter_t). pxLockCore NULL means "wake every
- * waiter on this lock" and exists for the cross-core path, which is handed a lock *number* out of a
- * bitmask and cannot name the primitive.
+ * Only the list pxLockCore hashes to is walked, and only waiters whose pxLockCore matches are taken;
+ * foreign waiters that merely share the striped spin lock and the hash stay linked and asleep (see
+ * the note on PortSyncWaiter_t). pxLockCore NULL means "wake every waiter on every list of this lock"
+ * and exists for the cross-core path, which is handed a lock *number* out of a bitmask and cannot
+ * name the primitive.
+ *
+ * A copied handle stays valid until it is delivered because the task it names cannot be freed in
+ * between: each pass counts itself in ulPortSyncNotifiesInFlight[] before it takes a node, and
+ * vPortSyncCleanUpTask() waits for the count to drain. Two choices keep that wait short and free of
+ * deadlock. The window between unlock and delivery runs with PendSV masked, so this task cannot be
+ * switched out inside it -- a cleanup waiting on it always waits for code that is running, on the
+ * other core. And the notifications go through the FromISR variant in task context too: its
+ * critical section takes only the kernel's ISR lock, never the task lock that vTaskSuspendAll()
+ * holds for the whole suspension on SMP, so a cleanup in a task that suspended the scheduler cannot
+ * be what the notifier waits for. The FromISR variant also restores BASEPRI rather than clearing it,
+ * which keeps the PendSV mask up across the batch.
  */
     static void prvPortSyncNotify( spin_lock_t * pxSpinLock,
                                    uint32_t ulLockNum,
                                    const struct lock_core * pxLockCore,
-                                   uint32_t ulSave,
-                                   BaseType_t xFromISR )
+                                   uint32_t ulSave )
     {
         BaseType_t xHigherPriorityTaskWoken = pdFALSE;
         BaseType_t xMoreWaiters;
+        /* The lists to walk: the primitive's own, or for NULL every list of the lock. */
+        uint32_t ulList = ( pxLockCore != NULL ) ? prvPortSyncListIndex( ulLockNum, pxLockCore )
+                                                 : ( ulLockNum * configPICO_SYNC_WAIT_LISTS_PER_LOCK );
+        const uint32_t ulLastList = ( pxLockCore != NULL ) ? ulList
+                                                           : ( ulList + configPICO_SYNC_WAIT_LISTS_PER_LOCK - 1U );
 
         do
         {
             TaskHandle_t xBatch[ portPICO_SYNC_NOTIFY_BATCH ];
-            PortSyncWaiter_t ** ppxLink = &pxPortSyncWaitLists[ ulLockNum ];
+            PortSyncWaiter_t ** ppxLink = &pxPortSyncWaitLists[ ulList ];
             PortSyncWaiter_t * pxRest;
             UBaseType_t uxCount = 0;
             UBaseType_t i;
+            uint32_t ulOriginalMask;
+
+            /* Counted before the first node leaves the list. Sequentially consistent, so the count is
+             * visible to vPortSyncCleanUpTask() no later than the unlink is -- the cleanup may read a
+             * list head without taking the lock. */
+            ( void ) __atomic_add_fetch( &ulPortSyncNotifiesInFlight[ ulLockNum ], 1UL, __ATOMIC_SEQ_CST );
 
             while( ( uxCount < portPICO_SYNC_NOTIFY_BATCH ) && ( *ppxLink != NULL ) )
             {
@@ -3023,11 +4296,11 @@ BaseType_t xPortIsInsideInterrupt( void )
                 }
             }
 
-            /* "More waiters" must mean more *matching* ones. Taking it to mean "list not empty", as
-             * it did while every waiter was woken, would spin this loop forever the moment a foreign
-             * waiter shares the lock: the next pass would take nothing and find the list non-empty
-             * again. Everything before ppxLink has already been taken or skipped, so scanning from
-             * there is enough. */
+            /* "More waiters" must mean more *matching* ones. "List not empty" would spin this loop
+             * forever the moment a foreign waiter shares the list: the next pass would take nothing
+             * and find the list non-empty again. Everything before ppxLink has already been taken or
+             * skipped, so scanning from there is enough. With this list done, the NULL case moves on
+             * to the next non-empty list of the lock. */
             xMoreWaiters = pdFALSE;
 
             for( pxRest = *ppxLink; pxRest != NULL; pxRest = pxRest->pxNext )
@@ -3039,20 +4312,27 @@ BaseType_t xPortIsInsideInterrupt( void )
                 }
             }
 
+            while( ( xMoreWaiters == pdFALSE ) && ( ulList < ulLastList ) )
+            {
+                ulList++;
+
+                if( pxPortSyncWaitLists[ ulList ] != NULL )
+                {
+                    xMoreWaiters = pdTRUE;
+                }
+            }
+
+            ulOriginalMask = prvPortSyncMaskPreemption();
             spin_unlock( pxSpinLock, ulSave );
 
             for( i = 0; i < uxCount; i++ )
             {
-                if( xFromISR != pdFALSE )
-                {
-                    vTaskNotifyGiveIndexedFromISR( xBatch[ i ], configPICO_SYNC_NOTIFY_INDEX,
-                                                   &xHigherPriorityTaskWoken );
-                }
-                else
-                {
-                    ( void ) xTaskNotifyGiveIndexed( xBatch[ i ], configPICO_SYNC_NOTIFY_INDEX );
-                }
+                vTaskNotifyGiveIndexedFromISR( xBatch[ i ], configPICO_SYNC_NOTIFY_INDEX,
+                                               &xHigherPriorityTaskWoken );
             }
+
+            ( void ) __atomic_sub_fetch( &ulPortSyncNotifiesInFlight[ ulLockNum ], 1UL, __ATOMIC_RELEASE );
+            prvPortSyncRestorePreemption( ulOriginalMask );
 
             if( xMoreWaiters != pdFALSE )
             {
@@ -3060,10 +4340,9 @@ BaseType_t xPortIsInsideInterrupt( void )
             }
         } while( xMoreWaiters != pdFALSE );
 
-        if( xFromISR != pdFALSE )
-        {
-            portYIELD_FROM_ISR( xHigherPriorityTaskWoken );
-        }
+        /* In task context as well: it pends PendSV, which is what the kernel's own notify would have
+         * done for a woken task that is to run on this core. */
+        portYIELD_FROM_ISR( xHigherPriorityTaskWoken );
     }
 
 /**
@@ -3071,17 +4350,23 @@ BaseType_t xPortIsInsideInterrupt( void )
  *
  * The spin lock must be held on entry and is released here; it is re-taken briefly afterwards to
  * unlink. Returns pdTRUE if a notification arrived, pdFALSE on timeout.
+ *
+ * pxKey names the primitive and is only ever compared, never dereferenced; pxSpinLock is the lock
+ * the caller holds. They arrive separately so that nothing here reads the spin lock pointer out of
+ * the primitive a second time -- see vPortLockInternalSpinUnlockWithWaitOn().
  */
-    static BaseType_t prvPortSyncWait( struct lock_core * pxLock,
+    static BaseType_t prvPortSyncWait( const struct lock_core * pxKey,
+                                       spin_lock_t * pxSpinLock,
                                        uint32_t ulLockNum,
                                        uint32_t ulSave,
                                        TickType_t xTicksToWait )
     {
-        spin_lock_t * pxSpinLock = pxLock->spin_lock;
+        const uint32_t ulList = prvPortSyncListIndex( ulLockNum, pxKey );
         PortSyncWaiter_t xWaiter;
         uint32_t ulNotified;
+        BaseType_t xLinked;
 
-        prvPortSyncEnqueue( ulLockNum, &xWaiter, pxLock );
+        prvPortSyncEnqueue( ulList, &xWaiter, pxKey );
         spin_unlock( pxSpinLock, ulSave );
 
         /* Clear-on-exit: a surplus count would only cause a spurious return later, which the SDK
@@ -3090,21 +4375,98 @@ BaseType_t xPortIsInsideInterrupt( void )
         ulNotified = ulTaskNotifyTakeIndexed( configPICO_SYNC_NOTIFY_INDEX, pdTRUE, xTicksToWait );
 
         ulSave = spin_lock_blocking( pxSpinLock );
-        prvPortSyncDequeue( ulLockNum, &xWaiter );
+        xLinked = prvPortSyncDequeue( ulList, &xWaiter );
         spin_unlock( pxSpinLock, ulSave );
+
+        /* Timed out, but a notifier took the node in the meantime: its notification is committed and
+         * arrives shortly (prvPortSyncNotify() delivers with PendSV masked). Collect it here, so it
+         * does not end a later wait of this task before anything happened there. */
+        if( ( ulNotified == 0 ) && ( xLinked == pdFALSE ) )
+        {
+            ulNotified = ulTaskNotifyTakeIndexed( configPICO_SYNC_NOTIFY_INDEX, pdTRUE, portMAX_DELAY );
+        }
 
         return ( ulNotified != 0 ) ? pdTRUE : pdFALSE;
     }
 
-    void vPortLockInternalSpinUnlockWithWait( struct lock_core * pxLock,
-                                              uint32_t ulSave )
+/* See portmacro.h. Runs as the first action of prvDeleteTCB(), outside any kernel critical section,
+ * for a task that is no longer running and can no longer enqueue itself.
+ *
+ * A list head is read without its lock first, and the lock is taken only for a list that holds
+ * anything. The deleted task's node, if any, was linked before the task last blocked, so it shows up
+ * here; and skipping empty lists keeps this off every hardware spin lock that never carries waiters --
+ * the kernel's own among them, whose task lock this core holds while the scheduler is suspended.
+ *
+ * The wait for the in-flight counts is a plain spin. A pass that is counted is running on the other
+ * core with PendSV masked (see prvPortSyncNotify()), needs nothing this side holds, and drops its
+ * count within a handful of notifications. It is never on this core: a pass cannot be switched out,
+ * and an ISR that runs one has finished before the interrupted code resumes. */
+    void vPortSyncCleanUpTask( void * pxTCB ) PRIVILEGED_FUNCTION;
+
+    void vPortSyncCleanUpTask( void * pxTCB ) /* PRIVILEGED_FUNCTION */
+    {
+        uint32_t ulLockNum;
+        uint32_t ulList;
+
+        for( ulList = 0; ulList < ( NUM_SPIN_LOCKS * configPICO_SYNC_WAIT_LISTS_PER_LOCK ); ulList++ )
+        {
+            if( __atomic_load_n( &pxPortSyncWaitLists[ ulList ], __ATOMIC_RELAXED ) != NULL )
+            {
+                spin_lock_t * pxSpinLock = spin_lock_instance( ulList / configPICO_SYNC_WAIT_LISTS_PER_LOCK );
+                uint32_t ulSave = spin_lock_blocking( pxSpinLock );
+                PortSyncWaiter_t ** ppxLink = &pxPortSyncWaitLists[ ulList ];
+
+                while( *ppxLink != NULL )
+                {
+                    if( ( *ppxLink )->xTask == ( TaskHandle_t ) pxTCB )
+                    {
+                        *ppxLink = ( *ppxLink )->pxNext;
+                    }
+                    else
+                    {
+                        ppxLink = &( ( *ppxLink )->pxNext );
+                    }
+                }
+
+                spin_unlock( pxSpinLock, ulSave );
+            }
+        }
+
+        /* Pairs with the sequentially consistent count in prvPortSyncNotify(): a list head read
+         * above as already emptied implies the count of the pass that emptied it is visible below. */
+        __atomic_thread_fence( __ATOMIC_SEQ_CST );
+
+        for( ulLockNum = 0; ulLockNum < NUM_SPIN_LOCKS; ulLockNum++ )
+        {
+            while( __atomic_load_n( &ulPortSyncNotifiesInFlight[ ulLockNum ], __ATOMIC_ACQUIRE ) != 0UL )
+            {
+            }
+        }
+    }
+
+/* The three SDK interop hooks come in two shapes. The `...On` variants take the primitive's
+ * identity (pxKey, only ever compared) and the spin lock it is guarded by (pxSpinLock, the one
+ * actually operated) as separate arguments, and read neither out of the other. The SDK-shaped
+ * functions after them are thin wrappers that read pxLock->spin_lock exactly once.
+ *
+ * DIVERGENCE from the plain port, and the reason is the MPU. pico_sync is reachable from an
+ * unprivileged task through application system calls (pico-utils/pico/mpu_syscalls.c), and there
+ * the lock_core lives in memory that task -- and every other task in its zone -- can write. The
+ * system call validates the spin lock pointer once, into a local; if this code then fetched it
+ * again from the lock_core, a second task could swap it in between and have privileged code unlock
+ * (store 0 to) an address of its choosing. So the validated pointer is passed in, and the lock_core
+ * address is kept only as the wait-list key, which never has to be trusted: at worst a foreign key
+ * wakes nobody, or wakes a task that re-checks its condition and blocks again. */
+    void vPortLockInternalSpinUnlockWithWaitOn( const struct lock_core * pxKey,
+                                                spin_lock_t * pxSpinLock,
+                                                uint32_t ulSave )
     {
         configASSERT( !portCHECK_IF_IN_ISR() );
-        configASSERT( pxLock->spin_lock );
+        configASSERT( pxSpinLock );
 
         if( !portIS_FREE_RTOS_CORE() )
         {
-            spin_unlock( pxLock->spin_lock, ulSave );
+            spin_unlock( pxSpinLock, ulSave );
             __wfe();
         }
         else
@@ -3114,27 +4476,27 @@ BaseType_t xPortIsInsideInterrupt( void )
              * that happens after this method is called.
              *
              * The moment we unlock the spin lock, other tasks can run, so we must be sure that a
-             * notify occurring from here on cannot be missed. Earlier RP2xxx ports tried to hold
-             * interrupts off until the task had actually blocked, hooking the re-enable inside the
-             * kernel wait call; that was a hack, and interrupts were re-enabled at other points in
-             * that call anyway.
+             * notify occurring from here on cannot be missed. Holding interrupts off until the task
+             * has actually blocked cannot achieve that, because the kernel wait call re-enables
+             * them at points of its own.
              *
-             * The mechanism below removes the need for it: this task is already linked into the
+             * The mechanism below needs no such hold: this task is already linked into the
              * lock's wait list, and it was linked there under the very spin lock the caller used to
              * test its condition. A notify racing with us therefore either has not yet taken the
              * lock — in which case it will find us on the list — or has already taken us off it and
              * incremented our notification value, in which case the wait below returns at once.
              * There is no window in between, because a task notification is per-task state rather
              * than a bit shared with unrelated waiters. */
-            ( void ) prvPortSyncWait( pxLock, spin_lock_get_num( pxLock->spin_lock ),
+            ( void ) prvPortSyncWait( pxKey, pxSpinLock, spin_lock_get_num( pxSpinLock ),
                                       ulSave, portMAX_DELAY );
         }
     }
 
-    void vPortLockInternalSpinUnlockWithNotify( struct lock_core * pxLock,
-                                                uint32_t ulSave )
+    void vPortLockInternalSpinUnlockWithNotifyOn( const struct lock_core * pxKey,
+                                                  spin_lock_t * pxSpinLock,
+                                                  uint32_t ulSave )
     {
-        uint32_t ulLockNum = spin_lock_get_num( pxLock->spin_lock );
+        uint32_t ulLockNum = spin_lock_get_num( pxSpinLock );
 
         if( portIS_FREE_RTOS_CORE() )
         {
@@ -3146,14 +4508,13 @@ BaseType_t xPortIsInsideInterrupt( void )
             /* Takes the waiters off the list while the lock is still held and releases it before
              * notifying, so a notify can neither miss a waiter that enqueued under this lock nor
              * touch a node after its owner has been woken. */
-            prvPortSyncNotify( pxLock->spin_lock, ulLockNum, pxLock, ulSave,
-                               portCHECK_IF_IN_ISR() ? pdTRUE : pdFALSE );
+            prvPortSyncNotify( pxSpinLock, ulLockNum, pxKey, ulSave );
         }
         else
         {
             __sev();
             #if ( configNUMBER_OF_CORES == 1 )
-                if( pxCrossCoreSpinLock != pxLock->spin_lock )
+                if( pxCrossCoreSpinLock != pxSpinLock )
                 {
                     spin_lock_unsafe_blocking( pxCrossCoreSpinLock );
                     ulCrossCoreLockMask |= ( 1u << ulLockNum );
@@ -3171,21 +4532,22 @@ BaseType_t xPortIsInsideInterrupt( void )
                     multicore_doorbell_set_other_core(cDoorbellNum);
                 }
             #endif /* configNUMBER_OF_CORES == 1 */
-            spin_unlock( pxLock->spin_lock, ulSave );
+            spin_unlock( pxSpinLock, ulSave );
         }
     }
 
-    bool xPortLockInternalSpinUnlockWithBestEffortWaitOrTimeout( struct lock_core * pxLock,
-                                                                 uint32_t ulSave,
-                                                                 absolute_time_t uxUntil )
+    bool xPortLockInternalSpinUnlockWithBestEffortWaitOrTimeoutOn( const struct lock_core * pxKey,
+                                                                   spin_lock_t * pxSpinLock,
+                                                                   uint32_t ulSave,
+                                                                   absolute_time_t uxUntil )
     {
         configASSERT( !portCHECK_IF_IN_ISR() );
-        configASSERT( pxLock->spin_lock );
+        configASSERT( pxSpinLock );
 
         /* note no need to check LIB_PICO_MULTICORE, as this is always returns true if that is not defined */
         if( !portIS_FREE_RTOS_CORE() )
         {
-            spin_unlock( pxLock->spin_lock, ulSave );
+            spin_unlock( pxSpinLock, ulSave );
             return best_effort_wfe_or_timeout( uxUntil );
         }
         else
@@ -3197,15 +4559,15 @@ BaseType_t xPortIsInsideInterrupt( void )
 
             if( uxTicksToWait )
             {
-                /* Same wait-list mechanism as vPortLockInternalSpinUnlockWithWait(); see there.
+                /* Same wait-list mechanism as vPortLockInternalSpinUnlockWithWaitOn(); see there.
                  * Only the bound differs. */
-                ( void ) prvPortSyncWait( pxLock, spin_lock_get_num( pxLock->spin_lock ),
+                ( void ) prvPortSyncWait( pxKey, pxSpinLock, spin_lock_get_num( pxSpinLock ),
                                           ulSave, uxTicksToWait );
                 xBlocked = pdTRUE;
             }
             else
             {
-                spin_unlock( pxLock->spin_lock, ulSave );
+                spin_unlock( pxSpinLock, ulSave );
             }
 
             if( time_reached( uxUntil ) )
@@ -3214,13 +4576,10 @@ BaseType_t xPortIsInsideInterrupt( void )
             }
             else
             {
-                /* Yield only if we did not block. Upstream yields unconditionally ("we do not want
-                 * to hog the core"), which made sense while the wait could return without ever
-                 * descheduling. It no longer can: when uxTicksToWait was non-zero, prvPortSyncWait()
-                 * has already given up the core and come back on a notification, so the yield adds a
-                 * full PendSV round trip that switches to nobody. 
-                 * The uxTicksToWait == 0 case still yields, which is the case the original comment was
-                 * about. */
+                /* Yield only if we did not block, so as not to hog the core. When uxTicksToWait was
+                 * non-zero, prvPortSyncWait() has already given up the core and come back on a
+                 * notification, and a yield would add a full PendSV round trip that switches to
+                 * nobody. */
                 if( xBlocked == pdFALSE )
                 {
                     portYIELD();
@@ -3230,6 +4589,25 @@ BaseType_t xPortIsInsideInterrupt( void )
                 return false;
             }
         }
+    }
+
+    void vPortLockInternalSpinUnlockWithWait( struct lock_core * pxLock,
+                                              uint32_t ulSave )
+    {
+        vPortLockInternalSpinUnlockWithWaitOn( pxLock, pxLock->spin_lock, ulSave );
+    }
+
+    void vPortLockInternalSpinUnlockWithNotify( struct lock_core * pxLock,
+                                                uint32_t ulSave )
+    {
+        vPortLockInternalSpinUnlockWithNotifyOn( pxLock, pxLock->spin_lock, ulSave );
+    }
+
+    bool xPortLockInternalSpinUnlockWithBestEffortWaitOrTimeout( struct lock_core * pxLock,
+                                                                 uint32_t ulSave,
+                                                                 absolute_time_t uxUntil )
+    {
+        return xPortLockInternalSpinUnlockWithBestEffortWaitOrTimeoutOn( pxLock, pxLock->spin_lock, ulSave, uxUntil );
     }
 
     #if ( configSUPPORT_PICO_SYNC_INTEROP == 1 )
@@ -3243,8 +4621,7 @@ BaseType_t xPortIsInsideInterrupt( void )
             #endif /* configNUMBER_OF_CORES == 1 */
 
             /* The wait lists need no construction — they are statically zero-initialised, and
-             * nothing else is required, so unlike the event group this replaced there is no kernel
-             * object to create before the scheduler exists. */
+             * there is no kernel object to create before the scheduler exists. */
         }
     #endif /* if ( configSUPPORT_PICO_SYNC_INTEROP == 1 ) */
 #endif /* configSUPPORT_PICO_SYNC_INTEROP */

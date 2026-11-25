@@ -60,10 +60,102 @@
  * handed a pool index it silently dereferences a small integer and returns nonsense rather than
  * failing. Anything reaching past the wrapper layer has to resolve the handle first.
  *
- * Accepts both spellings (pool index and raw TCB pointer -- upstream leaks the latter in places) and
+ * Accepts both spellings (pool index and raw TCB pointer -- MPU_uxPortGetSystemState() hands out the
+ * latter) and
  * returns NULL for anything that is neither.
  */
     TaskHandle_t MPU_xPortResolveTaskHandle( TaskHandle_t xTask ) PRIVILEGED_FUNCTION;
+
+/**
+ * @brief The task-list snapshot for privileged code, without the wrapper's buffer check.
+ *
+ * MPU_uxTaskGetSystemState() checks that @p pxTaskStatusArray is writable *by the calling task* --
+ * xPortIsAuthorizedToAccessBufferFromWrapper(), i.e. the task's own regions plus its system call
+ * stack -- and returns 0 when it is not. That is the right question for an unprivileged caller
+ * handing in a buffer of its own, and the wrong one for privileged framework code whose buffer is a
+ * privileged object in the first place: a TaskStatus_t array holds raw TCB pointers, so privileged
+ * memory is exactly where it belongs, and there it fails the check. The snapshot then comes back
+ * empty with no error, which is how a status report loses its task list and a fault report its task
+ * names.
+ *
+ * So this exists for the same reason MPU_xPortResolveTaskHandle() does: privileged code that has to
+ * reach past the wrapper layer. It forwards to the kernel function unchanged -- which is all
+ * MPU_uxTaskGetSystemStateImpl() does once its check passes, so the array is identical either way.
+ *
+ * @note PRIVILEGED code only, and it validates nothing. An unprivileged caller cannot reach it (the
+ *       symbol is in privileged flash and is in no system call table), and a privileged caller is
+ *       inside the trust boundary. A buffer that an unprivileged task supplied must be checked with
+ *       xPortIsAuthorizedToAccessBuffer() *before* it gets here, like everywhere else.
+ */
+    UBaseType_t MPU_uxPortGetSystemState( TaskStatus_t * const pxTaskStatusArray,
+                                          const UBaseType_t uxArraySize,
+                                          configRUN_TIME_COUNTER_TYPE * const pulTotalRunTime ) PRIVILEGED_FUNCTION;
+
+    #if ( INCLUDE_vTaskDelete == 1 )
+
+/**
+ * @brief Delete a task, but never inside an application system call.
+ *
+ * vTaskDelete() on a task that is inside an application system call cuts privileged work off
+ * halfway: a file operation whose worker still writes into the caller's buffers, a lock held on the
+ * caller's behalf, a session nobody closes. This marks the task instead (PENDING), and the mark parks
+ * it where the call ends (ulSystemCallExit()) or where its next one would begin (vSystemCallEnter());
+ * a parked task deletes itself. A task outside any application system call is deleted at once. The
+ * checks below and the claim on the task are made in one critical section, so of two callers that
+ * meet on one task exactly one deletes it, and a slot handed to a new task meanwhile is not mistaken
+ * for the old one.
+ *
+ * While it waits, up to @p xSettleTicks, the call kicks the task every tick: an address wait and a
+ * pico_sync wait get a notification (vPortTaskDeleteKick()), and a wait between
+ * xPortTaskEnterAbortableWait() and vPortTaskLeaveAbortableWait() is ended with xTaskAbortDelay().
+ * Other waits are left alone -- code outside such a bracket may rely on a portMAX_DELAY wait
+ * returning only with success -- so a call that blocks there keeps the task until it returns by
+ * itself. Once the budget is spent the call gives up and reports that; the mark stays.
+ *
+ * A privileged task never enters a system call through the SVC, so it is deleted at once -- unless
+ * the calling task is unprivileged, which is refused: an unprivileged task may be the recorded
+ * creator of a privileged one that privileged code made on its behalf, and must not end it.
+ *
+ * @param xTask External handle (kernel object pool index), as returned by the create wrappers.
+ * @param ulSerial Non-zero: the task must still have this creation serial.
+ * @param ulParentSerial Non-zero: the task must have been created by the task with this serial.
+ * @param xSettleTicks How long to wait for an application system call to end; 0 does not wait.
+ *
+ * @return pdPASS if the task is deleted -- by this call, or by itself after this call marked it;
+ *         portTASK_DELETE_DEFERRED if it is still inside its call when the budget is spent, and
+ *         deletes itself once the call ends; pdFAIL if there was no such task, it failed a check, or
+ *         another caller had already claimed it.
+ *
+ * @note Privileged task context only, with the scheduler running and not suspended: it blocks in
+ *       vTaskDelay() while it waits.
+ */
+        BaseType_t MPU_xPortTaskDeleteSettled( TaskHandle_t xTask,
+                                               uint32_t ulSerial,
+                                               uint32_t ulParentSerial,
+                                               TickType_t xSettleTicks ) PRIVILEGED_FUNCTION;
+
+/**
+ * @brief One task created by the task with serial @p ulParentSerial that a delete may still claim.
+ *
+ * The search half of deleting a task's whole lineage: the caller deletes what this returns, hands the
+ * dead task's children to the lineage's root with vPortReparentChildren(), and asks again until NULL.
+ * Serials are never reused, so the children of a task already gone are still recognised by its serial.
+ *
+ * Skipped: a task marked for deletion (PENDING or CLAIMED) -- it is on its way out, and offering it
+ * again would only spend another settle budget on it -- and a privileged task while the calling task
+ * is unprivileged, which MPU_xPortTaskDeleteSettled() would refuse.
+ *
+ * @param ulParentSerial The creator's serial; 0 finds nothing.
+ * @param pulSerial Out, when a task is found: its serial, for MPU_xPortTaskDeleteSettled().
+ *
+ * @return The task's external handle, or NULL.
+ *
+ * @note Privileged callers only. One walk of the kernel object pool in a critical section.
+ */
+        TaskHandle_t MPU_xPortTaskFindChild( uint32_t ulParentSerial,
+                                             uint32_t * pulSerial ) PRIVILEGED_FUNCTION;
+
+    #endif /* INCLUDE_vTaskDelete */
 
     #if ( portKERNEL_OBJECT_POOL_STATS == 1 )
 
@@ -92,6 +184,11 @@
 
 /* Task handles are plain TCB pointers without wrappers v2, so resolving one is the identity. */
     #define MPU_xPortResolveTaskHandle( xTask )    ( xTask )
+
+/* Without wrappers v2 there is no wrapper in front of the kernel API and therefore no buffer check
+ * to reach past: the call is the kernel function. */
+    #define MPU_uxPortGetSystemState( pxTaskStatusArray, uxArraySize, pulTotalRunTime ) \
+    uxTaskGetSystemState( ( pxTaskStatusArray ), ( uxArraySize ), ( pulTotalRunTime ) )
 
 #endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 
