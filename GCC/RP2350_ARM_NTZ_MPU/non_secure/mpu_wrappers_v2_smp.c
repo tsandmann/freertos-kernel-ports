@@ -588,6 +588,13 @@
 
 /*-----------------------------------------------------------*/
 
+/* The four privileged creation wrappers below -- MPU_xTaskCreate(), MPU_xTaskCreateStatic() and
+ * their AffinitySet forms -- create with the scheduler suspended and store the pool slot before
+ * resuming it. Otherwise a task the scheduler starts at once (a higher priority one on the creator's
+ * core, or one the other core picks up) runs before its slot exists, and xTaskGetCurrentTaskHandle()
+ * returns NULL to it. The suspension nests with the one MPU_GetFreeIndexInKernelObjectPool() takes,
+ * and the yield the create asks for happens in xTaskResumeAll(). */
+
     #if ( configSUPPORT_DYNAMIC_ALLOCATION == 1 )
 
         BaseType_t MPU_xTaskCreate( TaskFunction_t pvTaskCode,
@@ -604,11 +611,19 @@
                                     UBaseType_t uxPriority,
                                     TaskHandle_t * pxCreatedTask ) /* PRIVILEGED_FUNCTION */
         {
+            BaseType_t xReturn;
+
             #if ( portFORCE_TASK_PRIVILEGE == 1 )
                 uxPriority |= portPRIVILEGE_BIT;
             #endif
 
-            return MPU_xTaskCreateUnforced_( pvTaskCode, pcName, uxStackDepth, pvParameters, uxPriority, pxCreatedTask );
+            vTaskSuspendAll();
+            {
+                xReturn = MPU_xTaskCreateUnforced_( pvTaskCode, pcName, uxStackDepth, pvParameters, uxPriority, pxCreatedTask );
+            }
+            ( void ) xTaskResumeAll();
+
+            return xReturn;
         }
 
     #endif /* configSUPPORT_DYNAMIC_ALLOCATION */
@@ -632,12 +647,20 @@
                                             StackType_t * const puxStackBuffer,
                                             StaticTask_t * const pxTaskBuffer ) /* PRIVILEGED_FUNCTION */
         {
+            TaskHandle_t xReturn;
+
             #if ( portFORCE_TASK_PRIVILEGE == 1 )
                 uxPriority |= portPRIVILEGE_BIT;
             #endif
 
-            return MPU_xTaskCreateStaticUnforced_( pxTaskCode, pcName, uxStackDepth, pvParameters, uxPriority,
-                                                   puxStackBuffer, pxTaskBuffer );
+            vTaskSuspendAll();
+            {
+                xReturn = MPU_xTaskCreateStaticUnforced_( pxTaskCode, pcName, uxStackDepth, pvParameters, uxPriority,
+                                                          puxStackBuffer, pxTaskBuffer );
+            }
+            ( void ) xTaskResumeAll();
+
+            return xReturn;
         }
 
     #endif /* configSUPPORT_STATIC_ALLOCATION */
@@ -669,6 +692,8 @@
             #if ( portFORCE_TASK_PRIVILEGE == 1 )
                 uxPriority |= portPRIVILEGE_BIT;
             #endif
+
+            vTaskSuspendAll();
 
             lIndex = MPU_GetFreeIndexInKernelObjectPool();
 
@@ -703,6 +728,8 @@
                     MPU_SetIndexFreeInKernelObjectPool( lIndex );
                 }
             }
+
+            ( void ) xTaskResumeAll();
 
             return xReturn;
         }
@@ -739,6 +766,8 @@
                 uxPriority |= portPRIVILEGE_BIT;
             #endif
 
+            vTaskSuspendAll();
+
             lIndex = MPU_GetFreeIndexInKernelObjectPool();
 
             if( lIndex != -1 )
@@ -768,6 +797,8 @@
                     MPU_SetIndexFreeInKernelObjectPool( lIndex );
                 }
             }
+
+            ( void ) xTaskResumeAll();
 
             return xExternalTaskHandle;
         }

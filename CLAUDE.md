@@ -232,6 +232,10 @@ commits). Where a step touches the plain port, it says so.
     `xSYSTEM_CALL_STACK_INFO::ulSystemCallStackUnusedWordsAtFree` before freeing, so the consumer's
     `vPortCleanUpTCB()`, called afterwards in `portCLEAN_UP_TCB()`, can read it (`UINT32_MAX` while the
     run exists and for a task without one). The order in `portCLEAN_UP_TCB()` stays. After 7.
+23. **Pool slot before the first run** — `mpu_wrappers_v2_smp.c`'s four privileged creation wrappers
+    (`MPU_xTaskCreate[Static]()`, `MPU_xTaskCreate[Static]AffinitySet()`) create under
+    `vTaskSuspendAll()` and store the slot before `xTaskResumeAll()`; otherwise a task that runs at
+    once gets NULL from `xTaskGetCurrentTaskHandle()`. The restricted forms are unchanged. After 2.
 
 Fork tags are `<kernel version>_<fork revision>`: a rebase onto a newer upstream bumps the suffix, a
 kernel-pin move changes the prefix and restarts the suffix.

@@ -133,6 +133,11 @@ What differs from the sibling port:
    bit, and it is the only entry point taking a MemoryRegion_t table, so unprivileged tasks go
    through it and do not need this switch turned off. Set the macro to 0 only if omitting the bit in
    a plain `xTaskCreate()` should mean "unprivileged"; every SDK task above then loses privilege too.
+ * `mpu_wrappers_v2_smp.c`: the four privileged task-creation wrappers (`MPU_xTaskCreate()`,
+   `MPU_xTaskCreateStatic()` and their `AffinitySet` forms) create with the scheduler suspended and
+   store the pool slot before resuming it. Upstream stores it after the create returns, so a task the
+   scheduler starts at once -- a higher priority one on the creator's core, or one the other core
+   picks up -- runs before its slot exists and gets NULL from `xTaskGetCurrentTaskHandle()`.
  * `mpu_wrappers_v2_smp.c`: a replacement for `MPU_xTimerDelete()`, which FreeRTOS V11.3.1 added.
    Upstream frees the timer's pool slot as soon as the delete command is queued. The timer daemon,
    though, handles expired timers before it drains its queue, so a timer that expires in between
