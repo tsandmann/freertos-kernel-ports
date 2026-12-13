@@ -236,6 +236,11 @@ commits). Where a step touches the plain port, it says so.
     (`MPU_xTaskCreate[Static]()`, `MPU_xTaskCreate[Static]AffinitySet()`) create under
     `vTaskSuspendAll()` and store the slot before `xTaskResumeAll()`; otherwise a task that runs at
     once gets NULL from `xTaskGetCurrentTaskHandle()`. The restricted forms are unchanged. After 2.
+24. **Priority ceiling per task** — `ulPriorityCeiling`, stamped in `vPortStoreTaskMPUSettings()`'s
+    creation call from the creator's `ulChildPriorityCeiling` (a port static before the scheduler), which
+    `ulPortSetChildPriorityCeiling()` sets for the calling task; `ulPortGetPriorityCeiling()` reads the
+    caller's own. 0 = none. The port only carries the number — what it allows is the consumer's policy,
+    applied where the consumer creates a task for an unprivileged caller. After 17, 21.
 
 Fork tags are `<kernel version>_<fork revision>`: a rebase onto a newer upstream bumps the suffix, a
 kernel-pin move changes the prefix and restarts the suffix.

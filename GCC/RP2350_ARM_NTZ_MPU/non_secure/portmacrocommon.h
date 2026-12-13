@@ -508,6 +508,18 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * a time, so a value set around a create is the one that create reads. Not inherited: a new task
  * starts at 0. */
             uint32_t ulChildSystemCallStackWords;
+
+/* The highest priority this task may give the tasks it creates on its own behalf, 0 meaning its own
+ * priority. The port only carries the number: what it allows is the consumer's policy, enforced where
+ * the consumer creates a task for an unprivileged caller. Set once, in vPortStoreTaskMPUSettings()'s
+ * creation call, from the creator's ulChildPriorityCeiling, and written by nothing afterwards -- so
+ * neither the task nor anything it runs can raise it. */
+            uint32_t ulPriorityCeiling;
+
+/* The ulPriorityCeiling of the tasks this task creates, 0 for none. Same rules as
+ * ulChildSystemCallStackWords: written only by ulPortSetChildPriorityCeiling() for the task that calls
+ * it, read in the creating task's context, not inherited. */
+            uint32_t ulChildPriorityCeiling;
         #endif
     } xMPU_SETTINGS;
 
@@ -647,6 +659,29 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * @return the previous value.
  */
         uint32_t ulPortSetChildSystemCallStackWords( uint32_t ulWords ) /* PRIVILEGED_FUNCTION */;
+
+/**
+ * @brief Set the priority ceiling of the tasks the calling task creates.
+ *
+ * Applies like ulPortSetChildSystemCallStackWords(): to every create that follows, until the next
+ * call, and before the scheduler runs to the creations from main(). Taken as given -- the bound on a
+ * request made for an unprivileged task is the consumer's to apply.
+ *
+ * Privileged callers only.
+ *
+ * @param ulCeiling the ceiling, 0 for none (the created task's own priority).
+ * @return the previous value.
+ */
+        uint32_t ulPortSetChildPriorityCeiling( uint32_t ulCeiling ) /* PRIVILEGED_FUNCTION */;
+
+/**
+ * @brief The calling task's priority ceiling, xMPU_SETTINGS::ulPriorityCeiling.
+ *
+ * Privileged callers only.
+ *
+ * @return the ceiling, 0 for none -- and 0 before the scheduler runs.
+ */
+        uint32_t ulPortGetPriorityCeiling( void ) /* PRIVILEGED_FUNCTION */;
 
 /* For the task delete claim in mpu_wrappers_v2_smp.c only, inside its critical section: wakes an
  * address wait and a pico_sync wait of xTask (an internal handle), so that a task a deleter waits for

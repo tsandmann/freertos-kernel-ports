@@ -2157,6 +2157,59 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress,
         return ulPrevious;
     }
 
+/* The ceiling for creations made before the scheduler runs. */
+    PRIVILEGED_DATA static uint32_t ulPortPreSchedulerChildPriorityCeiling = 0UL;
+
+/* The ceiling a task the calling task creates gets: its xMPU_SETTINGS::ulChildPriorityCeiling, or
+ * before the scheduler runs the value set from main(). Called from vPortStoreTaskMPUSettings()'s
+ * creation call, in the creator's context. */
+    static uint32_t prvPortChildPriorityCeiling( void ) PRIVILEGED_FUNCTION;
+
+    static uint32_t prvPortChildPriorityCeiling( void ) /* PRIVILEGED_FUNCTION */
+    {
+        uint32_t ulCeiling = ulPortPreSchedulerChildPriorityCeiling;
+
+        if( xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED )
+        {
+            ulCeiling = xTaskGetMPUSettings( NULL )->ulChildPriorityCeiling;
+        }
+
+        return ulCeiling;
+    }
+
+    uint32_t ulPortSetChildPriorityCeiling( uint32_t ulCeiling ) PRIVILEGED_FUNCTION;
+
+    uint32_t ulPortSetChildPriorityCeiling( uint32_t ulCeiling ) /* PRIVILEGED_FUNCTION */
+    {
+        uint32_t * pulField = &ulPortPreSchedulerChildPriorityCeiling;
+        uint32_t ulPrevious;
+
+        if( xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED )
+        {
+            pulField = &( xTaskGetMPUSettings( NULL )->ulChildPriorityCeiling );
+        }
+
+        /* The calling task's own field, as in ulPortSetChildSystemCallStackWords(). */
+        ulPrevious = *pulField;
+        *pulField = ulCeiling;
+
+        return ulPrevious;
+    }
+
+    uint32_t ulPortGetPriorityCeiling( void ) PRIVILEGED_FUNCTION;
+
+    uint32_t ulPortGetPriorityCeiling( void ) /* PRIVILEGED_FUNCTION */
+    {
+        uint32_t ulCeiling = 0UL;
+
+        if( xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED )
+        {
+            ulCeiling = xTaskGetMPUSettings( NULL )->ulPriorityCeiling;
+        }
+
+        return ulCeiling;
+    }
+
 #endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 /*-----------------------------------------------------------*/
 
@@ -3005,6 +3058,7 @@ void vPortEndScheduler( void ) /* PRIVILEGED_FUNCTION */
 
             #if ( configUSE_MPU_WRAPPERS_V1 == 0 )
                 xMPUSettings->ulDeletePending = 0UL;
+                xMPUSettings->ulPriorityCeiling = prvPortChildPriorityCeiling();
             #endif
 
             if( xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED )

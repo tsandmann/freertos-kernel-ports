@@ -226,6 +226,11 @@ allocated when it is created, with the size its creator set through
 `ulPortSetChildSystemCallStackWords()` (`portmacrocommon.h`), 0 meaning the default; a privileged task
 has none.
 
+Every task also carries a priority ceiling for the tasks it creates on its own behalf
+(`xMPU_SETTINGS::ulPriorityCeiling`, read with `ulPortGetPriorityCeiling()`), stamped at creation from
+the value its creator set through `ulPortSetChildPriorityCeiling()` and written by nothing afterwards.
+The port only carries the number; the consumer decides what it allows.
+
 You can set the following to enable save/restore of FPU state (you should set this is you are using floating point operations)
 
 ```c
