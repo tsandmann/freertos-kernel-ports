@@ -160,20 +160,25 @@ What differs from the sibling port:
    `FreeRTOS-Kernel/portable/Common/mpu_wrappers_v2.c`, the file `mpu_wrappers_v2_smp.c` (compiling
    both is a duplicate-symbol link error). Defines `PICO_FRTOS_MPU=1` and passes the upstream
    wrapper's path as `PORT_MPU_WRAPPERS_V2_SOURCE`.
- * `port_hot_path.h` / `tasks_mpu.c` / `list_mpu.c` / `port.c` / `library.cmake`: **the kernel's
-   hand-off path in SRAM**, the CMake option `PICO_FRTOS_MPU_KERNEL_HOT_PATH_IN_RAM` (default ON).
-   All privileged code otherwise runs from flash through the XIP cache, and every
-   `PRIVILEGED_FUNCTION` of an object shares one input section, so no linker script can keep the
-   hot functions apart from the cold ones. The critical sections, the SMP yield, scheduler
-   suspension, notifications, the tick, the task selection, the three list operations and the
-   port's pico_sync interop, address wait and doorbell go to `.time_critical.freertos.<name>`
-   sections instead, which the pico-sdk's linker scripts place in SRAM -- about 9 KB. `port.c`
-   marks its functions directly (`portHOT_FUNCTION()`, `portPRIVILEGED_HOT_FUNCTION()`); the
-   kernel's `tasks.c` and `list.c` are compiled through `tasks_mpu.c` and `list_mpu.c`, which make
-   `PRIVILEGED_FUNCTION` empty, re-declare the hot functions with their section and include the
-   original source (`PORT_KERNEL_TASKS_SOURCE`, `PORT_KERNEL_LIST_SOURCE`). Their cold functions
-   then arrive as `.text.<name>` of those objects, which the linker script must place in privileged
-   flash like the original objects. The system call boundary -- `vSystemCallEnter()`,
+ * `port_hot_path.h` / `tasks_mpu.c` / `list_mpu.c` / `port.c` / `portasm.h` /
+   `mpu_wrappers_v2_smp.c` / `library.cmake`: **the kernel's hand-off path in SRAM**, the CMake
+   option `PICO_FRTOS_MPU_KERNEL_HOT_PATH_IN_RAM` (default ON). All privileged code otherwise runs
+   from flash through the XIP cache, and every `PRIVILEGED_FUNCTION` of an object shares one input
+   section, so no linker script can keep the hot functions apart from the cold ones. The critical
+   sections, the SMP yield, scheduler suspension, notifications, the tick, the task selection, the
+   three list operations, the context switch (`PendSV_Handler()`), the two notification system
+   calls of an unprivileged hand-off (`MPU_xTaskGenericNotifyImpl()`,
+   `MPU_ulTaskGenericNotifyTakeImpl()`) and the port's pico_sync interop, address wait and doorbell
+   go to `.time_critical.freertos.<name>` sections instead, which the pico-sdk's linker scripts
+   place in SRAM -- about 9.5 KB. `port.c` marks its functions directly (`portHOT_FUNCTION()`,
+   `portPRIVILEGED_HOT_FUNCTION()`), `portasm.h` the context switch; the kernel's `tasks.c` and
+   `list.c` are compiled through `tasks_mpu.c` and `list_mpu.c`, which make `PRIVILEGED_FUNCTION`
+   empty, re-declare the hot functions with their section and include the original source
+   (`PORT_KERNEL_TASKS_SOURCE`, `PORT_KERNEL_LIST_SOURCE`); `mpu_wrappers_v2_smp.c` does the same
+   around its include of the upstream wrappers. Their cold functions then arrive as `.text.<name>`
+   of those objects, which the linker script must place in privileged flash like the original
+   objects. A consumer whose own code runs on the path -- application system calls, the TLS hooks
+   -- marks it with the same two macros. The system call boundary -- `vSystemCallEnter()`,
    `ulSystemCallExit()`, `vRequestSystemCallExit()`, `vPortSVCHandler_C()` and the buffer checks --
    stays `PRIVILEGED_FUNCTION`: SRAM code lies in no MPU region, so unprivileged tasks cannot write
    it, but privileged code and DMA can. OFF compiles the kernel sources directly.

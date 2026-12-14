@@ -149,7 +149,44 @@
  * check. */
 #define uxSystemCallImplementations             prvUpstreamSystemCallImplementations_unused
 
+/* The hot path in SRAM (port_hot_path.h): the two notification system calls the blocking hand-off of
+ * an unprivileged task enters. Upstream declares each with PRIVILEGED_FUNCTION right before its
+ * definition, and a second section would conflict with the one given here, so the upstream file is
+ * parsed with PRIVILEGED_FUNCTION empty -- the same as tasks_mpu.c does for tasks.c. Its other
+ * functions arrive as .text.<name> of this object then, which the consumer's linker script claims
+ * into privileged flash together with privileged_functions. Its headers come first, in upstream's
+ * order and with the renames above in effect, so that their own PRIVILEGED_FUNCTION declarations
+ * keep the section. */
+#if ( PICO_FRTOS_MPU_KERNEL_HOT_PATH_IN_RAM == 1 )
+    #define MPU_WRAPPERS_INCLUDED_FROM_API_FILE
+    #include "FreeRTOS.h"
+    #include "task.h"
+    #include "queue.h"
+    #include "timers.h"
+    #include "event_groups.h"
+    #include "stream_buffer.h"
+    #include "mpu_prototypes.h"
+    #include "mpu_syscall_numbers.h"
+    #undef MPU_WRAPPERS_INCLUDED_FROM_API_FILE
+    #include "port_hot_path.h"
+
+    #if ( configUSE_TASK_NOTIFICATIONS == 1 )
+        BaseType_t MPU_xTaskGenericNotifyImpl( const xTaskGenericNotifyParams_t * pxParams ) portHOT_FUNCTION( MPU_xTaskGenericNotifyImpl );
+        uint32_t MPU_ulTaskGenericNotifyTakeImpl( UBaseType_t uxIndexToWaitOn,
+                                                  BaseType_t xClearCountOnExit,
+                                                  TickType_t xTicksToWait ) portHOT_FUNCTION( MPU_ulTaskGenericNotifyTakeImpl );
+    #endif
+
+    #pragma push_macro( "PRIVILEGED_FUNCTION" )
+    #undef PRIVILEGED_FUNCTION
+    #define PRIVILEGED_FUNCTION
+#endif /* PICO_FRTOS_MPU_KERNEL_HOT_PATH_IN_RAM */
+
 #include portSMP_STRINGIFY( PORT_MPU_WRAPPERS_V2_SOURCE )
+
+#if ( PICO_FRTOS_MPU_KERNEL_HOT_PATH_IN_RAM == 1 )
+    #pragma pop_macro( "PRIVILEGED_FUNCTION" )
+#endif
 
 #undef MPU_xTaskCreate
 #undef MPU_xTaskCreateStatic

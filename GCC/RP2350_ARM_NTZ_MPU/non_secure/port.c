@@ -4044,7 +4044,7 @@ BaseType_t xPortIsInsideInterrupt( void )
     }
 /*-----------------------------------------------------------*/
 
-    BaseType_t xPortTaskDeletePending( void ) PRIVILEGED_FUNCTION;
+    BaseType_t xPortTaskDeletePending( void ) portPRIVILEGED_HOT_FUNCTION( xPortTaskDeletePending );
 
     BaseType_t xPortTaskDeletePending( void ) /* PRIVILEGED_FUNCTION */
     {

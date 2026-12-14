@@ -35,6 +35,9 @@
 /* MPU wrappers includes. */
 #include "mpu_wrappers.h"
 
+/* Hot path in SRAM: portPRIVILEGED_HOT_FUNCTION() for PendSV_Handler(). */
+#include "port_hot_path.h"
+
 /**
  * @brief Restore the context of the first task so that the first task starts
  * executing.
@@ -89,7 +92,7 @@ void vClearInterruptMask( uint32_t ulMask ) __attribute__( ( naked ) ) PRIVILEGE
 /**
  * @brief PendSV Exception handler.
  */
-void PendSV_Handler( void ) __attribute__( ( naked ) ) PRIVILEGED_FUNCTION;
+void PendSV_Handler( void ) __attribute__( ( naked ) ) portPRIVILEGED_HOT_FUNCTION( PendSV_Handler );
 
 /**
  * @brief SVC Handler.

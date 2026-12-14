@@ -43,9 +43,12 @@
  * PRIVILEGED_FUNCTION. SRAM code lies in no MPU region, so an unprivileged task cannot write it, but
  * privileged code and DMA can, and the checks cost nothing measurable where they are.
  *
- * port.c marks its functions directly. The kernel's tasks.c and list.c cannot be edited, so with the
- * option on library.cmake compiles them through tasks_mpu.c and list_mpu.c, which re-declare the hot
- * functions with the section before including the original source.
+ * port.c marks its functions directly, portasm.h the context switch (PendSV_Handler()). The kernel's
+ * tasks.c and list.c cannot be edited, so with the option on library.cmake compiles them through
+ * tasks_mpu.c and list_mpu.c, which re-declare the hot functions with the section before including
+ * the original source; mpu_wrappers_v2_smp.c does the same for the two notification system calls of
+ * the upstream wrappers. Consumer code on the same path -- application system calls, the TLS hooks
+ * the context switch calls -- uses the same macros, so the one option moves the whole path.
  *
  * portHOT_FUNCTION( name )             for a function without PRIVILEGED_FUNCTION.
  * portPRIVILEGED_HOT_FUNCTION( name )  for a function that is PRIVILEGED_FUNCTION when the option is

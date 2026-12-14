@@ -243,12 +243,14 @@ commits). Where a step touches the plain port, it says so.
     applied where the consumer creates a task for an unprivileged caller. After 17, 21.
 25. **Kernel hand-off path in SRAM** (`PICO_FRTOS_MPU_KERNEL_HOT_PATH_IN_RAM`, default ON) —
     `non_secure/port_hot_path.h` defines `portHOT_FUNCTION()` / `portPRIVILEGED_HOT_FUNCTION()`;
-    `port.c` marks its hot functions; `tasks_mpu.c` / `list_mpu.c` replace `tasks.c` / `list.c` in
-    `library.cmake`, empty `PRIVILEGED_FUNCTION`, re-declare the hot kernel functions with the section
-    and `#include` the original via `PORT_KERNEL_TASKS_SOURCE` / `PORT_KERNEL_LIST_SOURCE`. 
-    The system call boundary stays `PRIVILEGED_FUNCTION`.
-    **On a kernel bump re-check the signatures in `tasks_mpu.c`**; the consumer's linker script must
-    claim the two wrapper objects into privileged flash. After 12, 15.
+    `port.c` marks its hot functions, `portasm.h` `PendSV_Handler()`; `tasks_mpu.c` / `list_mpu.c`
+    replace `tasks.c` / `list.c` in `library.cmake`, empty `PRIVILEGED_FUNCTION`, re-declare the hot
+    kernel functions with the section and `#include` the original via `PORT_KERNEL_TASKS_SOURCE` /
+    `PORT_KERNEL_LIST_SOURCE`; `mpu_wrappers_v2_smp.c` does the same around the upstream wrappers for
+    `MPU_xTaskGenericNotifyImpl()` / `MPU_ulTaskGenericNotifyTakeImpl()` (`push_macro`/`pop_macro`, so
+    its own functions keep the section). The system call boundary stays `PRIVILEGED_FUNCTION`.
+    **On a kernel bump re-check the signatures in `tasks_mpu.c` and the two `Impl` declarations**; the
+    consumer's linker script must claim the wrapper objects into privileged flash. After 12, 15.
 
 Fork tags are `<kernel version>_<fork revision>`: a rebase onto a newer upstream bumps the suffix, a
 kernel-pin move changes the prefix and restarts the suffix.
