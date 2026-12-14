@@ -4,14 +4,30 @@
 
 # Called after the Raspberry Pi Pico SDK has been initialized to add our libraries
 
+# The kernel's hot path -- the blocking hand-off between two tasks and the context switch -- in SRAM
+# instead of privileged flash, where every privileged function of an object shares one input section
+# and the XIP cache misses on it. About 9.5 KB of SRAM. The system call boundary stays in flash. tasks.c
+# and list.c are then compiled through tasks_mpu.c and list_mpu.c, port.c marks its own functions;
+# see non_secure/port_hot_path.h.
+option(PICO_FRTOS_MPU_KERNEL_HOT_PATH_IN_RAM "MPU port: run the kernel's hand-off and context-switch path from SRAM" ON)
+if(PICO_FRTOS_MPU_KERNEL_HOT_PATH_IN_RAM)
+    set(_port_kernel_tasks_source ${CMAKE_CURRENT_LIST_DIR}/non_secure/tasks_mpu.c)
+    set(_port_kernel_list_source ${CMAKE_CURRENT_LIST_DIR}/non_secure/list_mpu.c)
+    set(_port_kernel_hot_path_in_ram 1)
+else()
+    set(_port_kernel_tasks_source ${FREERTOS_KERNEL_PATH}/tasks.c)
+    set(_port_kernel_list_source ${FREERTOS_KERNEL_PATH}/list.c)
+    set(_port_kernel_hot_path_in_ram 0)
+endif()
+
 add_library(FreeRTOS-Kernel-Core INTERFACE)
 target_sources(FreeRTOS-Kernel-Core INTERFACE
         ${FREERTOS_KERNEL_PATH}/croutine.c
         ${FREERTOS_KERNEL_PATH}/event_groups.c
-        ${FREERTOS_KERNEL_PATH}/list.c
+        ${_port_kernel_list_source}
         ${FREERTOS_KERNEL_PATH}/queue.c
         ${FREERTOS_KERNEL_PATH}/stream_buffer.c
-        ${FREERTOS_KERNEL_PATH}/tasks.c
+        ${_port_kernel_tasks_source}
         ${FREERTOS_KERNEL_PATH}/timers.c
         )
 target_include_directories(FreeRTOS-Kernel-Core INTERFACE ${FREERTOS_KERNEL_PATH}/include)
@@ -62,7 +78,15 @@ target_compile_definitions(FreeRTOS-Kernel INTERFACE
         # Passed as a define rather than an include directory so the kernel root stays off the
         # search path; same idiom as PICO_CONFIG_RTOS_ADAPTER_HEADER above.
         PORT_MPU_WRAPPERS_V2_SOURCE=${FREERTOS_KERNEL_PATH}/portable/Common/mpu_wrappers_v2.c
+        # The hot path switch above, for port_hot_path.h, and the kernel sources tasks_mpu.c and
+        # list_mpu.c include -- the same idiom again.
+        PICO_FRTOS_MPU_KERNEL_HOT_PATH_IN_RAM=${_port_kernel_hot_path_in_ram}
+        PORT_KERNEL_TASKS_SOURCE=${FREERTOS_KERNEL_PATH}/tasks.c
+        PORT_KERNEL_LIST_SOURCE=${FREERTOS_KERNEL_PATH}/list.c
 )
+unset(_port_kernel_tasks_source)
+unset(_port_kernel_list_source)
+unset(_port_kernel_hot_path_in_ram)
 
 # LTO vs. inline assembly: the system call layer is reached only from naked __asm bodies --
 # mpu_wrappers_v2_asm.c branches to MPU_<API>Impl, portasm.c's SVC_Handler to vSystemCallEnter /

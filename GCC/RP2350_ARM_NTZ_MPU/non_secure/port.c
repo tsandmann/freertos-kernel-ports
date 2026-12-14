@@ -52,6 +52,9 @@
 #include "mpu_wrappers.h"
 #include "mpu_syscall_numbers.h"
 
+/* Hot path in SRAM: portHOT_FUNCTION() / portPRIVILEGED_HOT_FUNCTION(). */
+#include "port_hot_path.h"
+
 /* Portasm includes. */
 #include "portasm.h"
 
@@ -479,7 +482,7 @@ typedef void ( * portISR_t )( void );
     static void prvPortSyncNotify( spin_lock_t * pxSpinLock,
                                    uint32_t ulLockNum,
                                    const struct lock_core * pxLockCore,
-                                   uint32_t ulSave );
+                                   uint32_t ulSave ) portHOT_FUNCTION( prvPortSyncNotify );
 
     #if ( configNUMBER_OF_CORES == 1 )
         /* One bit per spin lock (NUM_SPIN_LOCKS <= 32), collected on a non-FreeRTOS core and handed
@@ -558,7 +561,7 @@ void vPortExitCritical( void ) PRIVILEGED_FUNCTION;
 /**
  * @brief SysTick handler.
  */
-void SysTick_Handler( void ) PRIVILEGED_FUNCTION;
+void SysTick_Handler( void ) portPRIVILEGED_HOT_FUNCTION( SysTick_Handler );
 
 /**
  * @brief C part of SVC handler.
@@ -1378,7 +1381,7 @@ void SysTick_Handler( void ) /* PRIVILEGED_FUNCTION */
 
 /*-----------------------------------------------------------*/
 
-    struct tskTaskControlBlock * xPortGetCurrentTaskExternalHandle( void ) PRIVILEGED_FUNCTION;
+    struct tskTaskControlBlock * xPortGetCurrentTaskExternalHandle( void ) portPRIVILEGED_HOT_FUNCTION( xPortGetCurrentTaskExternalHandle );
 
     struct tskTaskControlBlock * xPortGetCurrentTaskExternalHandle( void ) /* PRIVILEGED_FUNCTION */
     {
@@ -2457,6 +2460,7 @@ void vPortSVCHandler_C( uint32_t * pulCallerStackAddress,
 /*-----------------------------------------------------------*/
 
 #if ( LIB_PICO_MULTICORE == 1 ) && ( configSUPPORT_PICO_SYNC_INTEROP == 1 || configNUMBER_OF_CORES > 1)
+    portHOT_FUNCTION( prvDoorbellInterruptHandler )
     static void prvDoorbellInterruptHandler()
     {
         if (cDoorbellNum >= 0 && multicore_doorbell_is_set_current_core(cDoorbellNum))
@@ -3548,6 +3552,7 @@ BaseType_t xPortIsInsideInterrupt( void )
 
 #if ( ( configASSERT_DEFINED == 1 ) && ( portHAS_ARMV8M_MAIN_EXTENSION == 1 ) )
 
+    portHOT_FUNCTION( vPortValidateInterruptPriority )
     void vPortValidateInterruptPriority( void )
     {
         uint32_t ulCurrentInterrupt;
@@ -3842,7 +3847,7 @@ BaseType_t xPortIsInsideInterrupt( void )
  * longer take away. The barrier at the end orders the list entry before the caller's load, for the
  * wake that tests the list head without the critical section. */
         void vPortAddressWaitPrepare( const void * pvAddress,
-                                      PortAddressWaitCounter_t * pxCounter ) PRIVILEGED_FUNCTION;
+                                      PortAddressWaitCounter_t * pxCounter ) portPRIVILEGED_HOT_FUNCTION( vPortAddressWaitPrepare );
 
         void vPortAddressWaitPrepare( const void * pvAddress,
                                       PortAddressWaitCounter_t * pxCounter ) /* PRIVILEGED_FUNCTION */
@@ -3878,7 +3883,7 @@ BaseType_t xPortIsInsideInterrupt( void )
 
 /* A notification left over by a walk that read the address just before it is cleared here ends the
  * task's next block early, unless the prepare before it clears it first -- which it does. */
-        BaseType_t xPortAddressWaitBlock( TickType_t xTicksToWait ) PRIVILEGED_FUNCTION;
+        BaseType_t xPortAddressWaitBlock( TickType_t xTicksToWait ) portPRIVILEGED_HOT_FUNCTION( xPortAddressWaitBlock );
 
         BaseType_t xPortAddressWaitBlock( TickType_t xTicksToWait ) /* PRIVILEGED_FUNCTION */
         {
@@ -3911,7 +3916,7 @@ BaseType_t xPortIsInsideInterrupt( void )
  * its notification state, and a notify between that and portCLEAN_UP_TCB() would put a task that
  * still reads "waiting" back onto a ready list. Every delete goes through the claim in
  * mpu_wrappers_v2_smp.c, which marks the task CLAIMED inside this lock's critical section first. */
-        UBaseType_t uxPortAddressWake( const void * pvAddress ) PRIVILEGED_FUNCTION;
+        UBaseType_t uxPortAddressWake( const void * pvAddress ) portPRIVILEGED_HOT_FUNCTION( uxPortAddressWake );
 
         UBaseType_t uxPortAddressWake( const void * pvAddress ) /* PRIVILEGED_FUNCTION */
         {
@@ -4189,6 +4194,7 @@ BaseType_t xPortIsInsideInterrupt( void )
  * it. LOCK_INVALID_OWNER_ID is all ones and would take 2^31 task creations to reach. */
     #define portLOCK_OWNER_ID_TASK_BIT    ( 0x80000000UL )
 
+    portHOT_FUNCTION( ulPortLockGetCurrentOwnerId )
     uint32_t ulPortLockGetCurrentOwnerId()
     {
         if( portIS_FREE_RTOS_CORE() )
@@ -4409,6 +4415,7 @@ BaseType_t xPortIsInsideInterrupt( void )
  * the caller holds. They arrive separately so that nothing here reads the spin lock pointer out of
  * the primitive a second time -- see vPortLockInternalSpinUnlockWithWaitOn().
  */
+    portHOT_FUNCTION( prvPortSyncWait )
     static BaseType_t prvPortSyncWait( const struct lock_core * pxKey,
                                        spin_lock_t * pxSpinLock,
                                        uint32_t ulLockNum,
@@ -4511,6 +4518,7 @@ BaseType_t xPortIsInsideInterrupt( void )
  * (store 0 to) an address of its choosing. So the validated pointer is passed in, and the lock_core
  * address is kept only as the wait-list key, which never has to be trusted: at worst a foreign key
  * wakes nobody, or wakes a task that re-checks its condition and blocks again. */
+    portHOT_FUNCTION( vPortLockInternalSpinUnlockWithWaitOn )
     void vPortLockInternalSpinUnlockWithWaitOn( const struct lock_core * pxKey,
                                                 spin_lock_t * pxSpinLock,
                                                 uint32_t ulSave )
@@ -4546,6 +4554,7 @@ BaseType_t xPortIsInsideInterrupt( void )
         }
     }
 
+    portHOT_FUNCTION( vPortLockInternalSpinUnlockWithNotifyOn )
     void vPortLockInternalSpinUnlockWithNotifyOn( const struct lock_core * pxKey,
                                                   spin_lock_t * pxSpinLock,
                                                   uint32_t ulSave )
@@ -4590,6 +4599,7 @@ BaseType_t xPortIsInsideInterrupt( void )
         }
     }
 
+    portHOT_FUNCTION( xPortLockInternalSpinUnlockWithBestEffortWaitOrTimeoutOn )
     bool xPortLockInternalSpinUnlockWithBestEffortWaitOrTimeoutOn( const struct lock_core * pxKey,
                                                                    spin_lock_t * pxSpinLock,
                                                                    uint32_t ulSave,
@@ -4695,6 +4705,7 @@ BaseType_t xPortIsInsideInterrupt( void )
 /*-----------------------------------------------------------*/
 
 #if ( configNUMBER_OF_CORES != 1 )
+    portHOT_FUNCTION( vYieldCore )
     void vYieldCore( int xCoreID )
     {
         /* Remove warning if configASSERT is not defined.
