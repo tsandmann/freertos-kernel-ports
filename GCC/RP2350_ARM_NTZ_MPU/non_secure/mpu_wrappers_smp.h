@@ -67,6 +67,24 @@
     TaskHandle_t MPU_xPortResolveTaskHandle( TaskHandle_t xTask ) PRIVILEGED_FUNCTION;
 
 /**
+ * @brief Gives a task the raw kernel API created a kernel object pool slot, the way the creation
+ * wrappers do once their create call returns.
+ *
+ * For privileged code that creates a task past the wrappers -- xTaskCreateRestricted*() called with
+ * MPU_WRAPPERS_INCLUDED_FROM_API_FILE defined -- so that the task stays out of the pool until the
+ * caller has finished with it: nothing that takes an external handle (a delete, a lineage search) can
+ * reach a task without a slot. An unprivileged task is granted access to itself, as by upstream's
+ * MPU_xTaskCreateRestricted().
+ *
+ * @param xInternalTaskHandle The TCB, not yet in the pool.
+ * @return The task's external handle, or NULL when the pool is full; the task is then still the
+ *         caller's to delete.
+ *
+ * Privileged callers only. Suspends the scheduler for the slot, which nests.
+ */
+    TaskHandle_t MPU_xPortRegisterCreatedTask( TaskHandle_t xInternalTaskHandle ) PRIVILEGED_FUNCTION;
+
+/**
  * @brief The task-list snapshot for privileged code, without the wrapper's buffer check.
  *
  * MPU_uxTaskGetSystemState() checks that @p pxTaskStatusArray is writable *by the calling task* --
@@ -184,6 +202,9 @@
 
 /* Task handles are plain TCB pointers without wrappers v2, so resolving one is the identity. */
     #define MPU_xPortResolveTaskHandle( xTask )    ( xTask )
+
+/* Without a pool a task's handle is its TCB, which is all registering it would give. */
+    #define MPU_xPortRegisterCreatedTask( xInternalTaskHandle )    ( xInternalTaskHandle )
 
 /* Without wrappers v2 there is no wrapper in front of the kernel API and therefore no buffer check
  * to reach past: the call is the kernel function. */

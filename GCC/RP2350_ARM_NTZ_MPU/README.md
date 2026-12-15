@@ -138,6 +138,19 @@ What differs from the sibling port:
    store the pool slot before resuming it. Upstream stores it after the create returns, so a task the
    scheduler starts at once -- a higher priority one on the creator's core, or one the other core
    picks up -- runs before its slot exists and gets NULL from `xTaskGetCurrentTaskHandle()`.
+ * `mpu_wrappers_v2_smp.c` / `mpu_wrappers_smp.h` / `port.c` / `portmacrocommon.h`: **a create in two
+   halves, and work a delete may not cut off**. `MPU_xPortRegisterCreatedTask()` is the second half of
+   `MPU_xTaskCreateRestricted()` -- pool slot and the task's access to itself -- for privileged code
+   that creates through the raw kernel API and registers the task only once it has finished with it;
+   until then no external handle names the task, so no delete and no lineage search reaches it. With
+   the scheduler suspended across the whole create, on SMP the task lock is held for all of it and
+   the other core spins for it with interrupts masked. `vPortTaskEnterNoDeleteSection()` /
+   `vPortTaskLeaveNoDeleteSection()` (nesting, `xMPU_SETTINGS::ulNoDeleteDepth`) bracket privileged
+   work that would leave something behind if its task died halfway: `MPU_xPortTaskDeleteSettled()`
+   treats a task inside the bracket like one inside an application system call -- marks it, kicks
+   it, reports it busy -- and the task deletes itself where its outermost bracket ends, or at an
+   outermost enter that finds the mark. `MPU_vTaskDelete()` on another task's handle does not wait,
+   as upstream's does not.
  * `mpu_wrappers_v2_smp.c`: a replacement for `MPU_xTimerDelete()`, which FreeRTOS V11.3.1 added.
    Upstream frees the timer's pool slot as soon as the delete command is queued. The timer daemon,
    though, handles expired timers before it drains its queue, so a timer that expires in between

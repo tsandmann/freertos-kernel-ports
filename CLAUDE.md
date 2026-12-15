@@ -252,6 +252,16 @@ commits). Where a step touches the plain port, it says so.
     **On a kernel bump re-check the signatures in `tasks_mpu.c` and the two `Impl` declarations**; the
     consumer's linker script must claim the wrapper objects into privileged flash. After 12, 15.
 
+26. **Create in two halves, no-delete section** — `MPU_xPortRegisterCreatedTask()` in
+    `mpu_wrappers_v2_smp.c` (pool slot + self grant for a task created past the wrappers, NULL when the
+    pool is full); `vPortTaskEnterNoDeleteSection()` / `vPortTaskLeaveNoDeleteSection()` in `port.c`
+    with the depth counter `xMPU_SETTINGS::ulNoDeleteDepth`: `prvPortTaskTryClaim()` answers BUSY for a
+    task inside the bracket, as for one inside an application system call, and the outermost leave (or
+    an outermost enter that finds the mark) deletes the task through `MPU_vTaskDelete( NULL )`; inside
+    an application system call both leave it to the boundary. Same barrier pairing as the system call
+    flag. What a consumer holds a task off its cores with until it is registered is the consumer's.
+    After 14, 23.
+
 Fork tags are `<kernel version>_<fork revision>`: a rebase onto a newer upstream bumps the suffix, a
 kernel-pin move changes the prefix and restarts the suffix.
 

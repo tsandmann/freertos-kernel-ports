@@ -564,6 +564,39 @@
 
 /*-----------------------------------------------------------*/
 
+/* See mpu_wrappers_smp.h. The second half of MPU_xTaskCreateRestricted(), after its create call. */
+    TaskHandle_t MPU_xPortRegisterCreatedTask( TaskHandle_t xInternalTaskHandle ) /* PRIVILEGED_FUNCTION */
+    {
+        TaskHandle_t xExternalTaskHandle = NULL;
+        int32_t lIndex;
+
+        if( xInternalTaskHandle != NULL )
+        {
+            lIndex = MPU_GetFreeIndexInKernelObjectPool();
+
+            if( lIndex != -1 )
+            {
+                MPU_StoreTaskHandleAtIndex( lIndex, xInternalTaskHandle );
+
+                #if ( configENABLE_ACCESS_CONTROL_LIST == 1 )
+                {
+                    /* By default, an unprivileged task has access to itself. */
+                    if( ( xTaskGetMPUSettings( xInternalTaskHandle )->ulTaskFlags & portTASK_IS_PRIVILEGED_FLAG ) == 0UL )
+                    {
+                        vPortGrantAccessToKernelObject( xInternalTaskHandle, lIndex );
+                    }
+                }
+                #endif
+
+                xExternalTaskHandle = ( TaskHandle_t ) CONVERT_TO_EXTERNAL_INDEX( lIndex );
+            }
+        }
+
+        return xExternalTaskHandle;
+    }
+
+/*-----------------------------------------------------------*/
+
 /*-----------------------------------------------------------*/
 
 /* Handle-tolerant replacements for three wrappers the framework feeds internal handles. */
@@ -1213,11 +1246,12 @@
  * @param ulParentSerial Non-zero: the task must have been created by the task with this serial.
  * @param pulSerial In: non-zero means the task must have this serial -- a slot handed to a new task
  *        since the caller looked fails it. Out: the task's serial.
- * @param xWaitForAppSystemCall pdTRUE: do not claim a task that is inside an application system call;
- *        mark it PENDING instead, kick it (vPortTaskDeleteKick()) and report BUSY. The mark parks it
- *        when that call ends (ulSystemCallExit()) or the next one begins (vSystemCallEnter()), and
- *        the parked task deletes itself. The caller may wait and ask again. A task never waits for
- *        itself.
+ * @param xWaitForAppSystemCall pdTRUE: do not claim a task that is inside an application system call
+ *        or a vPortTaskEnterNoDeleteSection() bracket; mark it PENDING instead, kick it
+ *        (vPortTaskDeleteKick()) and report BUSY. The mark parks it when that call ends
+ *        (ulSystemCallExit()) or the next one begins (vSystemCallEnter()), or deletes it where its
+ *        outermost bracket ends (vPortTaskLeaveNoDeleteSection()). The caller may wait and ask again.
+ *        A task never waits for itself.
  * @param pxInternalTaskHandle Out, on TAKEN: the TCB to hand to vTaskDelete().
  */
         static BaseType_t prvPortTaskTryClaim( TaskHandle_t xTask,
@@ -1273,7 +1307,8 @@
 
                             if( ( xWaitForAppSystemCall != pdFALSE ) &&
                                 ( xInternalTaskHandle != xTaskGetCurrentTaskHandle() ) &&
-                                ( ( pxSettings->ulTaskFlags & portTASK_IN_APP_SYSTEM_CALL_FLAG ) != 0UL ) )
+                                ( ( ( pxSettings->ulTaskFlags & portTASK_IN_APP_SYSTEM_CALL_FLAG ) != 0UL ) ||
+                                  ( __atomic_load_n( &( pxSettings->ulNoDeleteDepth ), __ATOMIC_RELAXED ) != 0UL ) ) )
                             {
                                 xResult = portTASK_CLAIM_BUSY;
 

@@ -4080,6 +4080,60 @@ BaseType_t xPortIsInsideInterrupt( void )
     {
         xTaskGetMPUSettings( NULL )->ulTaskFlags &= ( ~portTASK_WAIT_ABORTABLE_FLAG );
     }
+/*-----------------------------------------------------------*/
+
+/* See portmacrocommon.h. The delete is the one prvPortParkTaskForDelete() makes: the task claims
+ * itself, or waits for the deleter that claimed it first. */
+    static void prvPortNoDeleteSectionCheck( const xMPU_SETTINGS * pxSettings ) PRIVILEGED_FUNCTION;
+
+    static void prvPortNoDeleteSectionCheck( const xMPU_SETTINGS * pxSettings ) /* PRIVILEGED_FUNCTION */
+    {
+        __atomic_thread_fence( __ATOMIC_SEQ_CST );
+
+        if( ( __atomic_load_n( &( pxSettings->ulDeletePending ), __ATOMIC_RELAXED ) != 0UL ) &&
+            ( ( pxSettings->ulTaskFlags & portTASK_IN_APP_SYSTEM_CALL_FLAG ) == 0UL ) )
+        {
+            MPU_vTaskDelete( NULL );
+        }
+    }
+/*-----------------------------------------------------------*/
+
+    void vPortTaskEnterNoDeleteSection( void ) PRIVILEGED_FUNCTION;
+
+    void vPortTaskEnterNoDeleteSection( void ) /* PRIVILEGED_FUNCTION */
+    {
+        xMPU_SETTINGS * const pxSettings = xTaskGetMPUSettings( NULL );
+        const uint32_t ulDepth = pxSettings->ulNoDeleteDepth;
+
+        __atomic_store_n( &( pxSettings->ulNoDeleteDepth ), ulDepth + 1UL, __ATOMIC_RELAXED );
+
+        /* Nested: a mark set since the outermost enter is the outermost leave's to act on. */
+        if( ulDepth == 0UL )
+        {
+            prvPortNoDeleteSectionCheck( pxSettings );
+        }
+    }
+/*-----------------------------------------------------------*/
+
+    void vPortTaskLeaveNoDeleteSection( void ) PRIVILEGED_FUNCTION;
+
+    void vPortTaskLeaveNoDeleteSection( void ) /* PRIVILEGED_FUNCTION */
+    {
+        xMPU_SETTINGS * const pxSettings = xTaskGetMPUSettings( NULL );
+        const uint32_t ulDepth = pxSettings->ulNoDeleteDepth;
+
+        configASSERT( ulDepth != 0UL );
+
+        if( ulDepth != 0UL )
+        {
+            __atomic_store_n( &( pxSettings->ulNoDeleteDepth ), ulDepth - 1UL, __ATOMIC_RELAXED );
+
+            if( ulDepth == 1UL )
+            {
+                prvPortNoDeleteSectionCheck( pxSettings );
+            }
+        }
+    }
 
 #endif /* ( configENABLE_MPU == 1 ) && ( configUSE_MPU_WRAPPERS_V1 == 0 ) */
 /*-----------------------------------------------------------*/

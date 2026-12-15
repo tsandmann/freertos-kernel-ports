@@ -494,6 +494,11 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  * core, and a read-modify-write of a shared word would lose one side's update. */
             uint32_t ulDeletePending;
 
+/* How deep the task is in vPortTaskEnterNoDeleteSection() brackets, 0 outside them. Written by the
+ * task alone, in thread mode; a deleter on the other core only reads it -- see prvPortTaskTryClaim()
+ * in mpu_wrappers_v2_smp.c. */
+            uint32_t ulNoDeleteDepth;
+
 /* The task's external handle -- its kernel object pool index plus one -- once a lookup has found it,
  * 0 until then. A cache, filled by the first lookup that scans the pool for this task and checked
  * against the pool on every later one, so a stale or forged value is never taken on trust. It never
@@ -721,6 +726,32 @@ extern void vClearInterruptMask( uint32_t ulMask ) /* __attribute__(( naked )) P
  */
         BaseType_t xPortTaskEnterAbortableWait( void ) /* PRIVILEGED_FUNCTION */;
         void vPortTaskLeaveAbortableWait( void ) /* PRIVILEGED_FUNCTION */;
+
+/**
+ * @brief Bracket privileged work that must not be cut off halfway: between these two, a deleter
+ * that claims the calling task (MPU_xPortTaskDeleteSettled()) marks it instead of deleting it, as it
+ * does for a task inside an application system call, and the task deletes itself where the outermost
+ * bracket ends.
+ *
+ * For work that leaves something behind when the task dies in the middle of it -- an allocation not
+ * handed on yet, a task created but not yet released to run. The bracket covers the whole of it,
+ * release on the failure path included, so that the moment the task deletes itself is one at which
+ * it holds nothing.
+ *
+ * The enter publishes the depth before it reads ulDeletePending, the claim publishes ulDeletePending
+ * before it reads the depth, each with a full barrier: either the enter sees the mark, or the claim
+ * sees the bracket. An outermost enter that finds a mark deletes the task on the spot, before any of
+ * the work has begun. A task inside an application system call leaves both deletes to the system call
+ * boundary, which parks it when the call ends.
+ *
+ * Only MPU_xPortTaskDeleteSettled() honours the bracket; MPU_vTaskDelete() on another task's handle
+ * deletes at once, as upstream's does.
+ *
+ * Privileged callers only, task context, nests. Neither may be called with the scheduler suspended:
+ * either may delete the calling task.
+ */
+        void vPortTaskEnterNoDeleteSection( void ) /* PRIVILEGED_FUNCTION */;
+        void vPortTaskLeaveNoDeleteSection( void ) /* PRIVILEGED_FUNCTION */;
 
     #endif
 
