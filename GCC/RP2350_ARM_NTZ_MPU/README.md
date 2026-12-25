@@ -17,11 +17,12 @@ What differs from the sibling port:
    stores the context in the TCB, so the six words are appended to `MAX_CONTEXT_SIZE`
    (`portDCP_CONTEXT_SIZE`) and written between the task's `r4-r11` and the hardware-saved frame.
    Without this every context switch corrupts in-flight `double` arithmetic.
- * `portmacro.h`: the inlined `ulPortSetInterruptMaskInline()` / `vPortClearInterruptMaskInline()`
-   are kept only for `configENABLE_MPU == 0`; the MPU build uses the out-of-line
-   `ulSetInterruptMask()` / `vClearInterruptMask()` from `portasm.c`, which live in the
-   `privileged_functions` section. Inlining them into the kernel's own sources only was measured:
-   no gain, and the extra privileged flash breaks the hot path's XIP cache arrangement.
+ * `portmacro.h`: in an MPU build `ulPortSetInterruptMaskInline()` / `vPortClearInterruptMaskInline()`
+   are inlined only in units that define `MPU_WRAPPERS_INCLUDED_FROM_API_FILE` while they include the
+   kernel headers, i.e. the kernel's and the port's own, whose code lies in privileged flash. Every
+   other unit calls the out-of-line `ulSetInterruptMask()` / `vClearInterruptMask()` from `portasm.c`
+   in the `privileged_functions` section: the hardware ignores an unprivileged `msr basepri` without a
+   fault, while the call faults. A consumer unit that defines the macro must never run unprivileged.
  * `portasm.c`: `PendSV_Handler()` skips the MPU reprogramming when `vTaskSwitchContext()` hands
    back the task that was just switched out -- the MPU still holds its regions.
  * `portmacrocommon.h` / `port.c` / `portasm.c`: **the region layout**. Fixed regions 0-3
